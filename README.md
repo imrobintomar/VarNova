@@ -25,14 +25,14 @@
 
 ## Features
 
-- **Gene annotation** — functional consequence calling against RefSeq, Ensembl, and UCSC KnownGene databases
-- **Filter annotation** — variant lookup against gnomAD, ClinVar, dbSNP, dbNSFP, COSMIC, ExAC, and any ANNOVAR-format database
-- **Full pipeline** — gene + multiple filter databases in a single pass; databases loaded once and reused across all samples
-- **ANNOVAR `.idx` support** — uses pre-built bin indexes for O(1) bin lookup; no full-file scanning
-- **Memory-mapped I/O** — large databases (18–96 GB) accessed without loading into RAM
-- **Parallel annotation** — filter databases queried in parallel per variant via [Rayon](https://github.com/rayon-rs/rayon)
-- **Native VCF input** — reads VCF 4.x directly; no format pre-conversion step required
-- **Single binary** — no runtime dependencies, no Perl/Java/Python required
+- **Gene annotation** - functional consequence calling against RefSeq, Ensembl, and UCSC KnownGene databases
+- **Filter annotation** - variant lookup against gnomAD, ClinVar, dbSNP, dbNSFP, COSMIC, ExAC, and any ANNOVAR-format database
+- **Full pipeline** - gene + multiple filter databases in a single pass; databases loaded once and reused across all samples
+- **ANNOVAR `.idx` support** - uses pre-built bin indexes for O(1) bin lookup; no full-file scanning
+- **Memory-mapped I/O** - large databases (18–96 GB) accessed without loading into RAM
+- **Parallel annotation** - filter databases queried in parallel per variant via [Rayon](https://github.com/rayon-rs/rayon)
+- **Native VCF input** - reads VCF 4.x directly; no format pre-conversion step required
+- **Single binary** - no runtime dependencies, no Perl/Java/Python required
 
 ---
 
@@ -40,30 +40,27 @@
 
 Benchmarked on:
 - **Machine:** 48-core CPU, 62 GB RAM
-- **Storage:** 7.3 TB HDD (~82 MB/s sequential read)
+- **Storage:** 7.3 TB HDD 
 - **Input:** 89,052 variants (GATK HaplotypeCaller, exome, hg38)
 - **Gene DB:** hg38 RefSeq (88,665 transcripts)
-- **Filter DBs (full pipeline):** gnomAD 4.1 exome (18 GB) + ClinVar 2024 (948 MB) + dbSNP 150 (13 GB)
+- **Filter DBs (full pipeline):** gnomAD 4.1 exome + ClinVar + dbSNP150
 
 ### Gene Annotation
 
 | Tool | Wall Time | Peak RAM | Speed |
 |------|-----------|----------|-------|
 | **VarNova** | **0.3 s** | **33 MB** | **296,840 variants/sec** |
-| VEP 115.2 | 1.5 s | 82 MB | 59,368 variants/sec |
-| ANNOVAR 2020 | 7.8 s | 639 MB | 11,416 variants/sec |
-| SnpEff 5.2a | 52.4 s | 4,002 MB | 1,699 variants/sec |
+| VEP  | 1.5 s | 82 MB | 59,368 variants/sec |
+| ANNOVAR  | 7.8 s | 639 MB | 11,416 variants/sec |
+| SnpEff  | 52.4 s | 4,002 MB | 1,699 variants/sec |
 
 ### Full Pipeline (gene + gnomAD + ClinVar + dbSNP)
 
 | Tool | Wall Time | Peak RAM | Speed |
 |------|-----------|----------|-------|
 | **VarNova** | **23.3 s** | **11.4 GB** | **3,821 variants/sec** |
-| ANNOVAR 2020 | 195.1 s | 639 MB | 456 variants/sec |
+| ANNOVAR  | 195.1 s | 639 MB | 456 variants/sec |
 
-> **Note:** VarNova loads all databases once and annotates all samples in sequence.
-> ANNOVAR re-scans each database per sample. For a 7-sample cohort, VarNova's
-> advantage grows to ~10× overall (43 min vs ~7 hours).
 
 ### Speedup Summary
 
@@ -78,22 +75,14 @@ RAM usage      (vs SnpEff):     121×  less
 
 ## Installation
 
-### Pre-built binary (Linux x86_64)
 
-```bash
-# Download latest release
-wget https://github.com/yourusername/varnova/releases/latest/download/varnova-linux-x86_64.tar.gz
-tar -xzf varnova-linux-x86_64.tar.gz
-mv varnova ~/.local/bin/
-varnova --version
-```
 
 ### Build from source
 
 **Requirements:** Rust ≥ 1.75 ([install via rustup](https://rustup.rs/))
 
 ```bash
-git clone https://github.com/yourusername/varnova.git
+git clone https://github.com/imrobintomar/varnova.git
 cd varnova
 cargo build --release
 # binary at: target/release/varnova
@@ -102,41 +91,7 @@ cp target/release/varnova ~/.local/bin/
 
 ---
 
-## Databases
 
-VarNova reads ANNOVAR-format databases directly. Download using ANNOVAR's `--downdb` command or from the ANNOVAR website.
-
-Recommended databases for hg38:
-
-```bash
-DB=/path/to/humandb
-
-# Gene databases (pick one)
-annotate_variation.pl --downdb refGene   $DB --buildver hg38
-annotate_variation.pl --downdb ensGene   $DB --buildver hg38
-annotate_variation.pl --downdb knownGene $DB --buildver hg38
-
-# Population frequency
-annotate_variation.pl --downdb gnomad41_exome   $DB --buildver hg38   # 18 GB
-annotate_variation.pl --downdb gnomad41_genome  $DB --buildver hg38   # 96 GB
-
-# Clinical
-annotate_variation.pl --downdb clinvar_20240730 $DB --buildver hg38
-
-# Variant IDs
-annotate_variation.pl --downdb avsnp151         $DB --buildver hg38
-
-# Functional scores
-annotate_variation.pl --downdb dbnsfp47a        $DB --buildver hg38   # 82 GB
-
-# Somatic
-annotate_variation.pl --downdb cosmic84_coding  $DB --buildver hg38
-```
-
-> VarNova automatically uses `.idx` sidecar files when present, reducing
-> memory usage by up to 4× compared to full-file scanning.
-
----
 
 ## Usage
 
@@ -318,22 +273,10 @@ tail -f varnova.log
 
 ---
 
-## Architecture
-
-VarNova is organized as a Cargo workspace:
-
-```
-varnova/
-├── crates/
-│   ├── varnova-core/     # Types, codon table, GenomeIndex (rust-lapper interval tree)
-│   ├── varnova-io/       # VCF reader, refGene loader, .idx-based DB lookup (memmap2)
-│   ├── varnova-anno/     # Gene, filter, and region annotation engines
-│   └── varnova-cli/      # Binary: argument parsing and pipeline orchestration
-```
 
 **Key design decisions:**
 
-- **Interval tree indexing** (`rust-lapper`) replaces ANNOVAR's linear bin-scan for gene lookup
+- **Interval tree indexing** (`rust-lapper`)  for gene lookup
 - **`.idx` sidecar files** used for O(1) bin lookup into large databases — no full-file scanning
 - **`memmap2`** memory-maps database files; the OS page cache handles what fits in RAM
 - **`rayon`** queries all filter databases in parallel per variant
@@ -361,14 +304,7 @@ cargo run --release --bin varnova -- gene \
 
 If you use VarNova in your research, please cite:
 
-> VarNova: a high-performance Rust-based genomic variant annotator.
-> *(manuscript in preparation)*
-
----
-
-## License
-
-MIT License — see [LICENSE](LICENSE) for details.
+> VarNova: a high-performance Rust-based genomic variant annotator
 
 ---
 
