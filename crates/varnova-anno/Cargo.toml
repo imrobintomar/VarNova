@@ -1,0 +1,11 @@
+[package]
+name    = "varnova-anno"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+varnova-core = { path = "../varnova-core" }
+varnova-io   = { path = "../varnova-io" }
+anyhow       = { workspace = true }
+rayon        = { workspace = true }
+log          = { workspace = true }

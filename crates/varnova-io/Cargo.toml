@@ -1,0 +1,12 @@
+[package]
+name    = "varnova-io"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+varnova-core = { path = "../varnova-core" }
+anyhow       = { workspace = true }
+thiserror    = { workspace = true }
+memmap2      = { workspace = true }
+log          = { workspace = true }
+rustc-hash   = { workspace = true }

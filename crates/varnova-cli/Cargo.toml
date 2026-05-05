@@ -1,0 +1,18 @@
+[package]
+name    = "varnova"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "varnova"
+path = "src/main.rs"
+
+[dependencies]
+varnova-core = { path = "../varnova-core" }
+varnova-io   = { path = "../varnova-io" }
+varnova-anno = { path = "../varnova-anno" }
+anyhow       = { workspace = true }
+clap         = { workspace = true }
+rayon        = { workspace = true }
+log          = { workspace = true }
+env_logger   = { workspace = true }

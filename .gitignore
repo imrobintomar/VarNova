@@ -1,0 +1,23 @@
+# Rust
+target/
+Cargo.lock
+
+# Data files
+*.vcf
+*.bam
+*.fastq
+*.gz
+*.tsv
+*.txt
+
+# Benchmark outputs
+benchmark/results/
+benchmark/accuracy/plots/
+results/
+
+# Logs
+*.log
+
+# Databases
+humandb/
+vep_cache/

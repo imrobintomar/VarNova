@@ -1,0 +1,10 @@
+[package]
+name    = "varnova-core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+thiserror  = { workspace = true }
+serde      = { workspace = true }
+rustc-hash = { workspace = true }
+rust-lapper = { workspace = true }
