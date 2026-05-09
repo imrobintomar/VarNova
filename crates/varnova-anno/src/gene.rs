@@ -1,176 +1,306 @@
 use varnova_core::types::{Annotation, FuncClass, Strand, Transcript, Variant};
 use varnova_core::GenomeIndex;
+use varnova_io::mrna::MrnaDb;
+use crate::exonic::classify_coding_snv;
 
-const SPLICING_THRESHOLD: u32 = 2;  // within 2 bp of exon boundary = splicing
+const SPLICING_THRESHOLD: u32 = 2;
 const UPSTREAM_THRESHOLD: u32 = 1_000;
 const DOWNSTREAM_THRESHOLD: u32 = 300;
 
-/// Annotate a single variant against the gene index.
-/// Returns one Annotation — the highest-priority consequence across all
-/// overlapping transcripts.
-pub fn annotate_gene(variant: &Variant, index: &GenomeIndex) -> Annotation {
+// ── Per-transcript annotation result ─────────────────────────────────────────
+
+struct TxAnno {
+    func:        FuncClass,
+    gene_detail: String,   // GeneDetail.refGene content for this transcript
+    exonic_func: String,   // ExonicFunc.refGene for this transcript
+    aa_change:   String,   // full GENE:NM_xxx:exonN:c.xxx:p.xxx for this transcript
+}
+
+// ── Public entry point ────────────────────────────────────────────────────────
+
+pub fn annotate_gene(
+    variant: &Variant,
+    index:   &GenomeIndex,
+    mrna_db: Option<&MrnaDb>,
+) -> Annotation {
     let transcripts = index.query(&variant.chrom, variant.start, variant.end);
 
     if transcripts.is_empty() {
-        return intergenic(variant, index);
+        return intergenic(variant);
     }
 
-    // collect per-transcript consequences, pick highest priority
-    let mut best: Option<(FuncClass, String, String)> = None;
+    // Annotate every overlapping transcript; group by gene.
+    // mRNA (codon-aware) is called only for the FIRST coding transcript per gene
+    // to get ExonicFunc + canonical AAChange. All other transcripts use fast
+    // classification (no mRNA lookup), matching ANNOVAR's performance profile.
+    let mut best_func   = FuncClass::Intergenic;
+    let mut gene_set    = std::collections::BTreeSet::new();
+    let mut gene_detail_parts: Vec<String> = Vec::new();
+    let mut exonic_set  = std::collections::BTreeSet::new();
+    let mut aa_parts:   Vec<String> = Vec::new();
+    let mut first_tx    = String::new();
+    let mut canonical_done = std::collections::HashSet::new(); // gene → mRNA done
 
     for tx in &transcripts {
-        if let Some((func, gene, detail)) = classify(variant, tx) {
-            let replace = match &best {
-                None => true,
-                Some((prev_func, _, _)) => func < *prev_func, // lower enum = higher severity
-            };
-            if replace {
-                best = Some((func, gene, detail));
+        // Use mRNA only for the first coding transcript per gene
+        let use_mrna = if tx.is_coding() && !canonical_done.contains(&tx.gene) {
+            canonical_done.insert(tx.gene.clone());
+            true
+        } else {
+            false
+        };
+
+        if let Some(anno) = classify_tx(variant, tx, if use_mrna { mrna_db } else { None }) {
+            gene_set.insert(tx.gene.clone());
+            if first_tx.is_empty() { first_tx = tx.name.split('#').next().unwrap_or("").to_string(); }
+
+            if anno.func < best_func { best_func = anno.func.clone(); }
+
+            if !anno.gene_detail.is_empty() {
+                gene_detail_parts.push(anno.gene_detail);
+            }
+            if !anno.exonic_func.is_empty() && anno.exonic_func != "." {
+                exonic_set.insert(anno.exonic_func);
+            }
+            if !anno.aa_change.is_empty() {
+                aa_parts.push(anno.aa_change);
             }
         }
     }
 
-    match best {
-        Some((func, gene, detail)) => Annotation {
-            variant: variant.clone(),
-            func,
-            gene,
-            detail,
-            extra: vec![],
-        },
-        None => intergenic(variant, index),
+    if best_func == FuncClass::Intergenic {
+        return intergenic(variant);
+    }
+
+    let gene_str    = gene_set.into_iter().collect::<Vec<_>>().join(",");
+    let gene_detail = gene_detail_parts.join(",");
+    let exonic_func = if exonic_set.is_empty() { ".".to_string() }
+                      else { exonic_set.into_iter().collect::<Vec<_>>().join(",") };
+    let aa_change_full = aa_parts.join(",");
+    let func_str    = best_func.as_func_str().to_string();
+
+    Annotation {
+        variant:        variant.clone(),
+        func:           best_func,
+        func_str,
+        gene:           gene_str,
+        gene_detail,
+        exonic_func,
+        aa_change_full,
+        transcript:     first_tx,
+        extra:          vec![],
     }
 }
 
-fn classify(variant: &Variant, tx: &Transcript) -> Option<(FuncClass, String, String)> {
+// ── Per-transcript classifier ─────────────────────────────────────────────────
+
+fn classify_tx(
+    variant: &Variant,
+    tx:      &Transcript,
+    mrna_db: Option<&MrnaDb>,
+) -> Option<TxAnno> {
     let v_start = variant.start;
     let v_end   = variant.end;
-    let gene    = tx.gene.clone();
+    let tx_id   = tx.name.split('#').next().unwrap_or(&tx.name).to_string();
+    let gene    = &tx.gene;
 
-    // upstream / downstream (before checking overlap proper)
+    // upstream / downstream
     if v_end < tx.tx_start {
         let dist = tx.tx_start - v_end;
         if dist <= UPSTREAM_THRESHOLD {
-            let detail = format!("dist={dist}");
-            return Some((FuncClass::Upstream, gene, detail));
+            return Some(TxAnno {
+                func:        FuncClass::Upstream,
+                gene_detail: format!("{tx_id}(dist={dist})"),
+                exonic_func: ".".into(),
+                aa_change:   String::new(),
+            });
         }
         return None;
     }
     if v_start > tx.tx_end {
         let dist = v_start - tx.tx_end;
         if dist <= DOWNSTREAM_THRESHOLD {
-            let detail = format!("dist={dist}");
-            return Some((FuncClass::Downstream, gene, detail));
+            return Some(TxAnno {
+                func:        FuncClass::Downstream,
+                gene_detail: format!("{tx_id}(dist={dist})"),
+                exonic_func: ".".into(),
+                aa_change:   String::new(),
+            });
         }
         return None;
     }
 
-    // variant overlaps the transcript span
-    let coding = tx.is_coding();
+    let coding   = tx.is_coding();
+    let mut exon_no   = 0u32;
+    let mut in_exon   = false;
+    let mut splicing  = false;
+    let mut splice_detail = String::new();
 
-    // check UTR / exonic / intronic / splicing
-    let mut in_exon = false;
-    let mut splicing = false;
+    for (ei, &(ex_start, ex_end)) in tx.exons.iter().enumerate() {
+        let exon_num = if tx.strand == Strand::Plus {
+            (ei + 1) as u32
+        } else {
+            (tx.exons.len() - ei) as u32
+        };
 
-    for &(ex_start, ex_end) in &tx.exons {
-        // splicing check: within SPLICING_THRESHOLD of exon boundary
+        // splicing check
         let near_start = v_start <= ex_start + SPLICING_THRESHOLD
-            && v_end   >= ex_start.saturating_sub(SPLICING_THRESHOLD);
-        let near_end   = v_start <= ex_end   + SPLICING_THRESHOLD
-            && v_end   >= ex_end  .saturating_sub(SPLICING_THRESHOLD);
+            && v_end >= ex_start.saturating_sub(SPLICING_THRESHOLD);
+        let near_end = v_start <= ex_end + SPLICING_THRESHOLD
+            && v_end >= ex_end.saturating_sub(SPLICING_THRESHOLD);
 
-        if (near_start || near_end)
-            && !(v_start >= ex_start && v_end <= ex_end)  // not fully inside exon
-        {
+        if (near_start || near_end) && !(v_start >= ex_start && v_end <= ex_end) {
             splicing = true;
+            splice_detail = format!("{gene}:{tx_id}:exon{exon_num}:splicing");
         }
 
         if v_start >= ex_start && v_end <= ex_end {
-            in_exon = true;
+            in_exon  = true;
+            exon_no  = exon_num;
 
             if !coding {
-                return Some((FuncClass::NcRNA, gene, tx.name.clone()));
+                return Some(TxAnno {
+                    func:        FuncClass::NcRNA,
+                    gene_detail: format!("{tx_id}"),
+                    exonic_func: ".".into(),
+                    aa_change:   String::new(),
+                });
             }
 
-            // UTR check
+            // UTR
             if v_end < tx.cds_start {
                 let utr = if tx.strand == Strand::Plus { FuncClass::UTR5 } else { FuncClass::UTR3 };
-                return Some((utr, gene, tx.name.clone()));
+                return Some(TxAnno {
+                    func:        utr,
+                    gene_detail: tx_id.clone(),
+                    exonic_func: ".".into(),
+                    aa_change:   String::new(),
+                });
             }
             if v_start > tx.cds_end {
                 let utr = if tx.strand == Strand::Plus { FuncClass::UTR3 } else { FuncClass::UTR5 };
-                return Some((utr, gene, tx.name.clone()));
+                return Some(TxAnno {
+                    func:        utr,
+                    gene_detail: tx_id.clone(),
+                    exonic_func: ".".into(),
+                    aa_change:   String::new(),
+                });
             }
 
-            // coding exon → classify by variant type
-            return Some(classify_coding(variant, tx));
+            // coding exon
+            return Some(classify_coding_tx(variant, tx, &tx_id, gene, exon_no, mrna_db));
         }
     }
 
     if splicing {
-        let detail = format!("{}:splicing", tx.name);
-        return Some((FuncClass::SplicingVariant, gene, detail));
+        return Some(TxAnno {
+            func:        FuncClass::SplicingVariant,
+            gene_detail: splice_detail,
+            exonic_func: ".".into(),
+            aa_change:   String::new(),
+        });
     }
 
-    if in_exon {
-        return None; // already handled above
-    }
+    if in_exon { return None; }
 
     // intronic
-    if coding {
-        Some((FuncClass::Intronic, gene, tx.name.clone()))
-    } else {
-        Some((FuncClass::NcRNA, gene, tx.name.clone()))
-    }
+    let func = if coding { FuncClass::Intronic } else { FuncClass::NcRNA };
+    Some(TxAnno {
+        func,
+        gene_detail: tx_id.clone(),
+        exonic_func: ".".into(),
+        aa_change:   String::new(),
+    })
 }
 
-fn classify_coding(variant: &Variant, tx: &Transcript) -> (FuncClass, String, String) {
-    let gene   = tx.gene.clone();
-    let detail = tx.name.clone();
+// ── Coding exon classification ────────────────────────────────────────────────
 
+fn classify_coding_tx(
+    variant: &Variant,
+    tx:      &Transcript,
+    tx_id:   &str,
+    gene:    &str,
+    exon_no: u32,
+    mrna_db: Option<&MrnaDb>,
+) -> TxAnno {
+
+    // Indels
     if variant.is_insertion() {
         let ins_len = variant.alt_al.len() as u32;
-        if ins_len % 3 == 0 {
-            return (FuncClass::NonsynonymousSNV, gene, detail); // in-frame insertion
+        let func = if ins_len % 3 == 0 {
+            FuncClass::NonsynonymousSNV  // in-frame insertion
         } else {
-            return (FuncClass::FrameshiftInsertion, gene, detail);
-        }
+            FuncClass::FrameshiftInsertion
+        };
+        let exonic_func = func.as_exonic_str().to_string();
+        return TxAnno { func, gene_detail: String::new(), exonic_func,
+            aa_change: format!("{gene}:{tx_id}:exon{exon_no}:.:.")  };
     }
 
     if variant.is_deletion() {
         let del_len = variant.end - variant.start + 1;
-        if del_len % 3 == 0 {
-            return (FuncClass::NonsynonymousSNV, gene, detail); // in-frame deletion
+        let func = if del_len % 3 == 0 {
+            FuncClass::NonsynonymousSNV  // in-frame deletion
         } else {
-            return (FuncClass::FrameshiftDeletion, gene, detail);
-        }
+            FuncClass::FrameshiftDeletion
+        };
+        let exonic_func = func.as_exonic_str().to_string();
+        return TxAnno { func, gene_detail: String::new(), exonic_func,
+            aa_change: format!("{gene}:{tx_id}:exon{exon_no}:.:.")  };
     }
 
     if variant.ref_al.len() != 1 || variant.alt_al.len() != 1 {
-        // block substitution
         let len = variant.ref_al.len() as u32;
-        if len % 3 == 0 {
-            return (FuncClass::NonsynonymousSNV, gene, detail);
-        } else {
-            return (FuncClass::FrameshiftBlockSubstitution, gene, detail);
+        let func = if len % 3 == 0 { FuncClass::NonsynonymousSNV }
+                   else             { FuncClass::FrameshiftBlockSubstitution };
+        let exonic_func = func.as_exonic_str().to_string();
+        return TxAnno { func, gene_detail: String::new(), exonic_func,
+            aa_change: format!("{gene}:{tx_id}:exon{exon_no}:.:.")  };
+    }
+
+    // SNV — use mRNA for codon-aware annotation
+    if let Some(db) = mrna_db {
+        if let Some(exonic) = classify_coding_snv(variant, tx, db) {
+            // exonic.detail = "NM_xxx:c.421A>G;p.Thr141Ala"
+            let hgvs = exonic.detail.splitn(2, ':')
+                .nth(1).unwrap_or("").replace(';', ":");
+            let exonic_func = exonic.func.as_exonic_str().to_string();
+            let aa_change = format!("{gene}:{tx_id}:exon{exon_no}:{hgvs}");
+            return TxAnno {
+                func:        exonic.func,
+                gene_detail: String::new(),
+                exonic_func,
+                aa_change,
+            };
         }
     }
 
-    // SNV — need codon context for synonymous vs nonsynonymous vs stop
-    // Without mRNA FASTA loaded here we return NonsynonymousSNV as placeholder.
-    // Full codon-aware annotation is done in the exonic sub-annotator with FASTA.
-    (FuncClass::NonsynonymousSNV, gene, detail)
-}
-
-fn intergenic(variant: &Variant, _index: &GenomeIndex) -> Annotation {
-    Annotation {
-        variant: variant.clone(),
-        func:    FuncClass::Intergenic,
-        gene:    "NONE".to_string(),
-        detail:  String::new(),
-        extra:   vec![],
+    // fallback (no mRNA)
+    TxAnno {
+        func:        FuncClass::NonsynonymousSNV,
+        gene_detail: String::new(),
+        exonic_func: "nonsynonymous SNV".into(),
+        aa_change:   format!("{gene}:{tx_id}:exon{exon_no}:.:."),
     }
 }
+
+// ── Intergenic ────────────────────────────────────────────────────────────────
+
+fn intergenic(variant: &Variant) -> Annotation {
+    Annotation {
+        variant:        variant.clone(),
+        func:           FuncClass::Intergenic,
+        func_str:       "intergenic".into(),
+        gene:           "NONE".into(),
+        gene_detail:    String::new(),
+        exonic_func:    ".".into(),
+        aa_change_full: String::new(),
+        transcript:     String::new(),
+        extra:          vec![],
+    }
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -196,46 +326,42 @@ mod tests {
     }
 
     fn snv(chrom: &str, pos: u32, ref_al: &str, alt_al: &str) -> Variant {
-        Variant {
-            chrom:  chrom.to_string(),
-            start:  pos,
-            end:    pos,
-            ref_al: ref_al.to_string(),
-            alt_al: alt_al.to_string(),
-            info:   None,
-        }
+        Variant { chrom: chrom.to_string(), start: pos, end: pos,
+                  ref_al: ref_al.to_string(), alt_al: alt_al.to_string(),
+                  info: None, vcf_original: None }
     }
 
     #[test]
     fn test_intronic() {
         let index = make_index();
-        let v = snv("17", 1600, "A", "T");
-        let anno = annotate_gene(&v, &index);
+        let anno = annotate_gene(&snv("17", 1600, "A", "T"), &index, None);
         assert_eq!(anno.func, FuncClass::Intronic);
+        assert_eq!(anno.func_str, "intronic");
         assert_eq!(anno.gene, "BRCA1");
     }
 
     #[test]
     fn test_utr5() {
         let index = make_index();
-        let v = snv("17", 1100, "A", "T"); // in exon1, before cds_start=1200
-        let anno = annotate_gene(&v, &index);
+        let anno = annotate_gene(&snv("17", 1100, "A", "T"), &index, None);
         assert_eq!(anno.func, FuncClass::UTR5);
+        assert_eq!(anno.func_str, "UTR5");
     }
 
     #[test]
     fn test_intergenic() {
         let index = make_index();
-        let v = snv("17", 9000, "A", "T");
-        let anno = annotate_gene(&v, &index);
+        let anno = annotate_gene(&snv("17", 9000, "A", "T"), &index, None);
         assert_eq!(anno.func, FuncClass::Intergenic);
     }
 
     #[test]
     fn test_coding_snv() {
         let index = make_index();
-        let v = snv("17", 2200, "A", "T"); // inside exon2, within CDS
-        let anno = annotate_gene(&v, &index);
+        let anno = annotate_gene(&snv("17", 2200, "A", "T"), &index, None);
         assert_eq!(anno.func, FuncClass::NonsynonymousSNV);
+        assert_eq!(anno.func_str, "exonic");
+        assert_eq!(anno.exonic_func, "nonsynonymous SNV");
+        assert!(anno.aa_change_full.contains("BRCA1:NM_001:exon2"));
     }
 }

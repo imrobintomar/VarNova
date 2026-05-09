@@ -10,3 +10,6 @@ thiserror    = { workspace = true }
 memmap2      = { workspace = true }
 log          = { workspace = true }
 rustc-hash   = { workspace = true }
+noodles-tabix = "0.61"
+noodles-bgzf  = "0.46"
+noodles-core  = "0.19"

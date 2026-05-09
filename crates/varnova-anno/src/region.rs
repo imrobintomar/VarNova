@@ -9,7 +9,7 @@ pub struct RegionResult {
 
 /// Look up variant against a region-based DB (BED, cytoBand, phastCons, etc.)
 /// Returns the overlapping region annotation if found.
-pub fn annotate_region(variant: &Variant, db: &DbLookup) -> RegionResult {
+pub fn annotate_region(variant: &Variant, db: &mut DbLookup) -> RegionResult {
     let records = db.lookup(&variant.chrom, variant.start);
 
     for record in records {

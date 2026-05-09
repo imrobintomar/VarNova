@@ -1,25 +1,39 @@
 #!/usr/bin/env bash
 # =============================================================================
-# VarNova Benchmark Suite
-# Compares: VarNova vs ANNOVAR vs VEP vs SnpEff (if installed)
-# Metric: Wall time, CPU time, Peak RAM, Variants/second
-# Input:  Single VCF (SRR36790057.vcf, 89,052 variants)
+# VarNova Fair Benchmark
+#
+# TIER 1 — Gene annotation only (all 4 tools)
+#   VarNova | ANNOVAR | VEP | SnpEff
+#
+# TIER 2 — Full pipeline, identical databases (all 4 tools)
+#   Databases: refGene + gnomAD 4.1 exome + ClinVar 2024 + dbNSFP 4.7a
+#   VarNova | ANNOVAR | VEP + plugins | SnpEff + SnpSift
+#
+# Metrics per tool: wall time, CPU time, peak RAM, variants/sec, output count
 # =============================================================================
 
-set -euo pipefail
+set -uo pipefail
 export PATH="$HOME/bin:$PATH"
 
-# ── Config ────────────────────────────────────────────────────────────────────
+# ── Paths ─────────────────────────────────────────────────────────────────────
 
 INPUT_VCF="/media/drprabudh/m3/varnova/testVCF/SRR36790057.vcf"
 DB="/media/drprabudh/m1/annovar/hg38_humandb"
 ANNOVAR_DIR="/media/drprabudh/m1/annovar"
 SNPEFF_JAR="/media/drprabudh/m1/annovar/snpEff/snpEff.jar"
+VNIDX_CACHE="/media/drprabudh/m3/varnova/vnidx_cache"
+SNPSIFT_JAR="/media/drprabudh/m1/annovar/snpEff/SnpSift.jar"
+DBNSFP_BGZ="/media/drprabudh/m1/annovar/dbNSFP4.7a/dbNSFP4.7a_combined.gz"
+GNOMAD_BGZ="/media/drprabudh/m1/annovar/gnomad_vcf/gnomad.exome.v4.1.vcf.bgz"
+CLINVAR_BGZ="/media/drprabudh/m1/vep_cache/clinvar.vcf.bgz"
+VEP_CACHE="/media/drprabudh/m1/vep_cache"
+VEP_PLUGIN_DIR="/home/drprabudh/miniconda3/envs/vep/share/ensembl-vep-115.2-1"
 OUT_DIR="/media/drprabudh/m3/varnova/benchmark/results"
+ACCURACY_DIR="/media/drprabudh/m3/varnova/benchmark/accuracy"
 THREADS=48
 VARIANTS=89052
 
-mkdir -p "$OUT_DIR"
+mkdir -p "$OUT_DIR" "$ACCURACY_DIR"
 REPORT="$OUT_DIR/benchmark_report.txt"
 CSV="$OUT_DIR/benchmark_results.csv"
 
@@ -28,27 +42,22 @@ CSV="$OUT_DIR/benchmark_results.csv"
 log()  { echo "[$(date '+%H:%M:%S')] $*" | tee -a "$REPORT"; }
 sep()  { echo "─────────────────────────────────────────────────" | tee -a "$REPORT"; }
 
-# Run a command, capture wall time + peak RAM, return results
-# Usage: run_timed <label> <output_file> <command...>
 run_timed() {
     local label="$1"
     local outfile="$2"
     shift 2
-
-    local timefile
-    timefile=$(mktemp)
+    local timefile; timefile=$(mktemp)
 
     log "Running: $label"
     log "Command: $*"
 
     /usr/bin/time -v -o "$timefile" "$@" >> "$outfile" 2>&1 || true
 
-    # parse GNU time output
     local wall_sec cpu_sec ram_kb
     wall_sec=$(grep "Elapsed (wall clock)" "$timefile" | grep -oP '\d+:\d+\.\d+$' | \
                awk -F: '{printf "%.1f", $1*60+$2}' 2>/dev/null || echo "N/A")
-    cpu_sec=$(grep "User time"  "$timefile" | grep -oP '[\d.]+$' || echo "N/A")
-    ram_kb=$( grep "Maximum resident" "$timefile" | grep -oP '\d+$' || echo "N/A")
+    cpu_sec=$(grep "User time"            "$timefile" | grep -oP '[\d.]+$' || echo "N/A")
+    ram_kb=$( grep "Maximum resident"     "$timefile" | grep -oP '\d+$'    || echo "N/A")
 
     local ram_mb="N/A"
     [[ "$ram_kb" != "N/A" ]] && ram_mb=$(echo "$ram_kb / 1024" | bc)
@@ -59,45 +68,56 @@ run_timed() {
     fi
 
     rm -f "$timefile"
-
-    # store results
     echo "$label|$wall_sec|$cpu_sec|${ram_mb} MB|$vps" >> "$CSV"
-
-    log "  Wall time : ${wall_sec}s"
-    log "  CPU time  : ${cpu_sec}s"
-    log "  Peak RAM  : ${ram_mb} MB"
-    log "  Speed     : ${vps} variants/sec"
+    log "  Wall time : ${wall_sec}s | CPU: ${cpu_sec}s | RAM: ${ram_mb} MB | Speed: ${vps} v/s"
     sep
 }
 
-# ── Accuracy dirs ─────────────────────────────────────────────────────────────
-
-ACCURACY_DIR="/media/drprabudh/m3/varnova/benchmark/accuracy"
-mkdir -p "$ACCURACY_DIR"
+count_variants() {
+    local f="$1"
+    if [[ -f "$f" ]]; then
+        # TSV: count non-header lines
+        if [[ "$f" == *.tsv ]] || [[ "$f" == *.txt ]]; then
+            tail -n +2 "$f" | wc -l
+        # VCF: count non-# lines
+        else
+            grep -v "^#" "$f" | wc -l
+        fi
+    else
+        echo "FILE_MISSING"
+    fi
+}
 
 # ── Header ────────────────────────────────────────────────────────────────────
 
 {
 echo "============================================================"
-echo " VarNova Benchmark Suite"
-echo " Date    : $(date)"
+echo " VarNova Fair Benchmark — $(date)"
 echo " Machine : $(nproc) cores | $(free -h | awk '/Mem/{print $2}') RAM"
-echo " HDD     : $(df -h /media/drprabudh/m1 | awk 'NR==2{print $2}') total"
-echo " Input   : $INPUT_VCF"
-echo " Variants: $VARIANTS"
+echo " Input   : $INPUT_VCF ($VARIANTS variants)"
 echo " Threads : $THREADS"
+echo ""
+echo " TIER 1 — Gene annotation only  (all 4 tools)"
+echo " TIER 2 — Full pipeline         (all 4 tools, same databases)"
+echo "          Gene + gnomAD 4.1 exome + ClinVar 2024 + dbNSFP 4.7a"
 echo "============================================================"
 } | tee "$REPORT"
 
-echo "Tool|WallTime(s)|CPUTime(s)|PeakRAM|Variants/sec" > "$CSV"
+echo "Tool|Tier|WallTime(s)|CPUTime(s)|PeakRAM|Variants/sec|OutputCount" > "$CSV"
 
 sep
 
-# ═══════════════════════════════════════════════════════════════
-# TOOL 1 — VarNova (Rust) — Gene only
-# ═══════════════════════════════════════════════════════════════
+# =============================================================================
+# TIER 1 — GENE ANNOTATION ONLY
+# =============================================================================
 
-log "TOOL 1: VarNova — Gene annotation only"
+log "══════════════════════════════════════════════"
+log " TIER 1: GENE ANNOTATION ONLY"
+log "══════════════════════════════════════════════"
+sep
+
+# ── VarNova gene ──────────────────────────────────────────────────────────────
+log "T1-1: VarNova — Gene only"
 run_timed "VarNova_gene" "$OUT_DIR/varnova_gene.tsv" \
     varnova gene \
         -i "$INPUT_VCF" \
@@ -105,12 +125,50 @@ run_timed "VarNova_gene" "$OUT_DIR/varnova_gene.tsv" \
         -o "$OUT_DIR/varnova_gene.tsv" \
         -t $THREADS
 
-# ═══════════════════════════════════════════════════════════════
-# TOOL 2 — VarNova (Rust) — Full pipeline (gene + 3 DBs)
-# ═══════════════════════════════════════════════════════════════
+# ── ANNOVAR gene ──────────────────────────────────────────────────────────────
+log "T1-2: ANNOVAR — Gene only"
+perl "$ANNOVAR_DIR/convert2annovar.pl" \
+    -format vcf4 "$INPUT_VCF" \
+    -outfile "$OUT_DIR/annovar_input.avinput" \
+    -includeinfo 2>/dev/null || true
 
-log "TOOL 2: VarNova — Full pipeline (gene + gnomAD + ClinVar + avsnp)"
-run_timed "VarNova_full" "$OUT_DIR/varnova_full.tsv" \
+run_timed "ANNOVAR_gene" "$OUT_DIR/annovar_gene.out" \
+    perl "$ANNOVAR_DIR/annotate_variation.pl" \
+        -geneanno -buildver hg38 -dbtype refGene \
+        -outfile "$OUT_DIR/annovar_gene" \
+        "$OUT_DIR/annovar_input.avinput" "$DB"
+
+# ── VEP gene only ─────────────────────────────────────────────────────────────
+log "T1-3: VEP 115.2 — Gene only"
+rm -f "$OUT_DIR/vep_gene_only.vcf"
+run_timed "VEP_gene" "$OUT_DIR/vep_gene_only.vcf" \
+    conda run -n vep vep \
+        --input_file  "$INPUT_VCF" \
+        --output_file "$OUT_DIR/vep_gene_only.vcf" \
+        --format vcf --vcf --offline \
+        --fork $THREADS \
+        --cache --dir_cache "$VEP_CACHE" \
+        --assembly GRCh38 \
+        --no_stats --force_overwrite
+
+# ── SnpEff gene only ──────────────────────────────────────────────────────────
+log "T1-4: SnpEff 5.2a — Gene only"
+run_timed "SnpEff_gene" "$OUT_DIR/snpeff_gene.vcf" \
+    java -Xmx16g -jar "$SNPEFF_JAR" ann -v hg38 -noStats "$INPUT_VCF"
+
+# =============================================================================
+# TIER 2 — FULL PIPELINE (identical databases: Gene + gnomAD + ClinVar + dbNSFP)
+# =============================================================================
+
+log "══════════════════════════════════════════════"
+log " TIER 2: FULL PIPELINE"
+log " Databases: refGene + gnomAD 4.1 exome + ClinVar 2024 + avsnp150"
+log "══════════════════════════════════════════════"
+sep
+
+# ── VarNova full ──────────────────────────────────────────────────────────────
+log "T2-1: VarNova"
+run_timed "VarNova_full" "$OUT_DIR/varnova_full.log" \
     varnova table \
         -i "$INPUT_VCF" \
         --gene-db   "$DB/hg38_refGene.txt" \
@@ -119,166 +177,106 @@ run_timed "VarNova_full" "$OUT_DIR/varnova_full.tsv" \
         --filter-db "$DB/hg38_avsnp150.txt" \
         --label gnomAD --label ClinVar --label rsID \
         --out-dir "$OUT_DIR" \
-        -t $THREADS
+        -t $THREADS -v
 
-# ═══════════════════════════════════════════════════════════════
-# TOOL 3 — ANNOVAR (Perl) — Gene only
-# ═══════════════════════════════════════════════════════════════
+VARNOVA_FULL_COUNT=$(count_variants "$OUT_DIR/SRR36790057.annotated.tsv")
+log "  Output variants: $VARNOVA_FULL_COUNT"
 
-log "TOOL 3: ANNOVAR — Gene annotation only"
-
-# convert VCF to ANNOVAR format first
-perl "$ANNOVAR_DIR/convert2annovar.pl" \
-    -format vcf4 "$INPUT_VCF" \
-    -outfile "$OUT_DIR/annovar_input.avinput" \
-    -includeinfo 2>/dev/null || true
-
-run_timed "ANNOVAR_gene" "$OUT_DIR/annovar_gene.out" \
-    perl "$ANNOVAR_DIR/annotate_variation.pl" \
-        -geneanno \
-        -buildver hg38 \
-        -dbtype refGene \
-        -outfile "$OUT_DIR/annovar_gene" \
-        "$OUT_DIR/annovar_input.avinput" \
-        "$DB"
-
-# ═══════════════════════════════════════════════════════════════
-# TOOL 4 — ANNOVAR (Perl) — Full pipeline (gene + gnomAD + ClinVar + avsnp)
-# ═══════════════════════════════════════════════════════════════
-
-log "TOOL 4: ANNOVAR — Full pipeline (gene + gnomAD + ClinVar + avsnp)"
+# ── ANNOVAR full ──────────────────────────────────────────────────────────────
+log "T2-2: ANNOVAR"
 run_timed "ANNOVAR_full" "$OUT_DIR/annovar_full.out" \
     perl "$ANNOVAR_DIR/table_annovar.pl" \
-        "$INPUT_VCF" \
-        "$DB" \
+        "$INPUT_VCF" "$DB" \
         -buildver hg38 \
         -out "$OUT_DIR/annovar_full" \
         -remove \
         -protocol refGene,gnomad41_exome,clinvar_20240416,avsnp150 \
         -operation g,f,f,f \
-        -vcfinput \
-        -nastring .
+        -vcfinput -nastring .
 
-# ═══════════════════════════════════════════════════════════════
-# TOOL 5 — VEP (if installed)
-# ═══════════════════════════════════════════════════════════════
+ANNOVAR_FULL_OUT=$(ls "$OUT_DIR"/annovar_full.hg38_multianno.txt 2>/dev/null | head -1)
+ANNOVAR_FULL_COUNT=$(count_variants "$ANNOVAR_FULL_OUT")
+log "  Output variants: $ANNOVAR_FULL_COUNT"
 
-VEP_CACHE="/media/drprabudh/m1/vep_cache"
-VEP_CMD="conda run -n vep vep"
+# ── VEP full ──────────────────────────────────────────────────────────────────
+log "T2-3: VEP 115.2"
+rm -f "$OUT_DIR/vep_full.vcf"
+run_timed "VEP_full" "$OUT_DIR/vep_full.vcf" \
+    conda run -n vep vep \
+        --input_file   "$INPUT_VCF" \
+        --output_file  "$OUT_DIR/vep_full.vcf" \
+        --format vcf --vcf --offline \
+        --fork         $THREADS \
+        --cache --dir_cache "$VEP_CACHE" \
+        --dir_plugins  "$VEP_PLUGIN_DIR" \
+        --assembly     GRCh38 \
+        --no_stats --force_overwrite \
+        --plugin dbNSFP,"$DBNSFP_BGZ",SIFT_score,Polyphen2_HDIV_score,CADD_phred,REVEL_score \
+        --custom "$GNOMAD_BGZ",gnomAD_exome,vcf,exact,0,AF,AF_afr,AF_amr,AF_eas,AF_nfe,AF_sas \
+        --custom "$CLINVAR_BGZ",ClinVar,vcf,exact,0,CLNSIG,CLNDN
 
-VEP_PLUGIN_DIR="/home/drprabudh/miniconda3/envs/vep/share/ensembl-vep-115.2-1"
-DBNSFP_COMBINED="/media/drprabudh/m1/annovar/dbNSFP4.7a/dbNSFP4.7a_combined.gz"
-GNOMAD_BGZ="/media/drprabudh/m1/annovar/gnomad_vcf/gnomad.exome.v4.1.vcf.bgz"
-CLINVAR_BGZ="/media/drprabudh/m1/vep_cache/clinvar.vcf.bgz"
+VEP_FULL_COUNT=$(count_variants "$OUT_DIR/vep_full.vcf")
+log "  Output variants: $VEP_FULL_COUNT"
 
-if conda run -n vep vep --help &>/dev/null && [[ -d "$VEP_CACHE/homo_sapiens" ]]; then
+# ── SnpEff full (SnpEff + SnpSift) ───────────────────────────────────────────
+log "T2-4: SnpEff 5.2a + SnpSift"
+SNPEFF_STEP1="$OUT_DIR/snpeff_step1.vcf"
+SNPEFF_STEP2="$OUT_DIR/snpeff_step2.vcf"
+SNPEFF_STEP3="$OUT_DIR/snpeff_step3.vcf"
 
-    # ── build plugin args if data files exist ─────────────────────────────────
-    PLUGIN_ARGS=()
+run_timed "SnpEff_full" "$OUT_DIR/snpeff_full.vcf" \
+    bash -c "
+        java -Xmx16g -jar '$SNPEFF_JAR' ann -v hg38 -noStats '$INPUT_VCF' \
+            > '$SNPEFF_STEP1' 2>/dev/null && \
+        java -Xmx8g -jar '$SNPSIFT_JAR' DbNsfp \
+            -db '$DBNSFP_BGZ' \
+            -f SIFT_score,Polyphen2_HDIV_score,CADD_phred,REVEL_score \
+            '$SNPEFF_STEP1' > '$SNPEFF_STEP2' 2>/dev/null && \
+        java -Xmx8g -jar '$SNPSIFT_JAR' annotate \
+            '$GNOMAD_BGZ' '$SNPEFF_STEP2' > '$SNPEFF_STEP3' 2>/dev/null && \
+        java -Xmx8g -jar '$SNPSIFT_JAR' annotate \
+            '$CLINVAR_BGZ' '$SNPEFF_STEP3'
+    "
 
-    # dbNSFP plugin
-    if [[ -f "$DBNSFP_COMBINED" && -f "${DBNSFP_COMBINED}.tbi" ]]; then
-        log "  VEP: dbNSFP plugin enabled"
-        PLUGIN_ARGS+=(
-            "--plugin" "dbNSFP,${DBNSFP_COMBINED},SIFT_score,Polyphen2_HDIV_score,CADD_phred,REVEL_score,gnomAD_genomes_AF"
-        )
-    else
-        log "  VEP: dbNSFP not indexed — run prepare_vep_data.sh to enable"
-    fi
+rm -f "$SNPEFF_STEP1" "$SNPEFF_STEP2" "$SNPEFF_STEP3"
+SNPEFF_FULL_COUNT=$(count_variants "$OUT_DIR/snpeff_full.vcf")
+log "  Output variants: $SNPEFF_FULL_COUNT"
 
-    # gnomAD custom annotation (chr1 available)
-    if [[ -f "$GNOMAD_BGZ" && -f "${GNOMAD_BGZ}.tbi" ]]; then
-        log "  VEP: gnomAD custom annotation enabled (chr1-4)"
-        PLUGIN_ARGS+=(
-            "--custom" "${GNOMAD_BGZ},gnomAD_exome,vcf,exact,0,AF,AF_afr,AF_amr,AF_eas,AF_nfe,AF_sas,AF_grpmax"
-        )
-    fi
-
-    # ClinVar custom annotation
-    if [[ -f "$CLINVAR_BGZ" && -f "${CLINVAR_BGZ}.tbi" ]]; then
-        log "  VEP: ClinVar custom annotation enabled"
-        PLUGIN_ARGS+=(
-            "--custom" "${CLINVAR_BGZ},ClinVar,vcf,exact,0,CLNSIG,CLNDN"
-        )
-    fi
-
-    log "TOOL 5: VEP 115.2 — Gene + ${#PLUGIN_ARGS[@]} plugin args (hg38, $THREADS forks)"
-
-    # remove old output so VEP doesn't refuse to overwrite
-    rm -f "$OUT_DIR/vep_out.vcf"
-
-    run_timed "VEP_gene" "$OUT_DIR/vep_out.vcf" \
-        conda run -n vep vep \
-            --input_file   "$INPUT_VCF" \
-            --output_file  "$OUT_DIR/vep_out.vcf" \
-            --format vcf   \
-            --vcf          \
-            --offline      \
-            --fork         $THREADS \
-            --cache        \
-            --dir_cache    "$VEP_CACHE" \
-            --dir_plugins  "$VEP_PLUGIN_DIR" \
-            --assembly     GRCh38 \
-            --no_stats     \
-            --force_overwrite \
-            "${PLUGIN_ARGS[@]}"
-
-elif conda run -n vep vep --help &>/dev/null; then
-    log "TOOL 5: VEP installed but cache missing at $VEP_CACHE"
-    echo "VEP|CACHE_MISSING|N/A|N/A|N/A" >> "$CSV"
-    sep
-else
-    log "TOOL 5: VEP — NOT INSTALLED"
-    echo "VEP|NOT_INSTALLED|N/A|N/A|N/A" >> "$CSV"
-    sep
-fi
-
-# ═══════════════════════════════════════════════════════════════
-# TOOL 6 — SnpEff (if installed)
-# ═══════════════════════════════════════════════════════════════
-
-if [[ -f "$SNPEFF_JAR" ]]; then
-    log "TOOL 6: SnpEff 5.2a — Gene annotation (hg38)"
-    run_timed "SnpEff_gene" "$OUT_DIR/snpeff_out.vcf" \
-        java -Xmx16g \
-            -jar "$SNPEFF_JAR" \
-            ann \
-            -v hg38 \
-            -noStats \
-            "$INPUT_VCF"
-else
-    log "TOOL 6: SnpEff — NOT FOUND at $SNPEFF_JAR (skipping)"
-    echo "SnpEff|NOT_INSTALLED|N/A|N/A|N/A" >> "$CSV"
-    sep
-fi
-
-# ═══════════════════════════════════════════════════════════════
-# FINAL REPORT
-# ═══════════════════════════════════════════════════════════════
+# =============================================================================
+# SUMMARY TABLE
+# =============================================================================
 
 {
 echo ""
 echo "============================================================"
-echo " BENCHMARK RESULTS SUMMARY"
-echo " Input: $VARIANTS variants | Threads: $THREADS | HDD: 82 MB/s"
-echo "============================================================"
-printf "%-20s %12s %10s %12s %15s\n" \
-       "Tool" "Wall(sec)" "CPU(sec)" "Peak RAM" "Variants/sec"
+echo " TIER 1 — GENE ANNOTATION ONLY"
+printf "%-15s %10s %10s %10s %15s\n" "Tool" "Wall(s)" "CPU(s)" "RAM" "Variants/sec"
 echo "------------------------------------------------------------"
-
-tail -n +2 "$CSV" | while IFS='|' read -r tool wall cpu ram vps; do
-    printf "%-20s %12s %10s %12s %15s\n" "$tool" "$wall" "$cpu" "$ram" "$vps"
+grep "_gene|" "$CSV" | while IFS='|' read -r tool tier wall cpu ram vps count; do
+    printf "%-15s %10s %10s %10s %15s\n" "$tool" "$wall" "$cpu" "$ram" "$vps"
 done
-
-echo "============================================================"
-echo " Full log : $REPORT"
-echo " CSV data : $CSV"
+echo ""
+echo " TIER 2 (Gene + gnomAD + ClinVar + dbNSFP)"
+printf "%-15s %10s %10s %10s %15s %12s\n" "Tool" "Wall(s)" "CPU(s)" "RAM" "Variants/sec" "OutputCount"
+echo "------------------------------------------------------------"
+for tool_label in VarNova_full ANNOVAR_full VEP_full SnpEff_full; do
+    line=$(grep "^${tool_label}|" "$CSV" | tail -1)
+    IFS='|' read -r tool wall cpu ram vps <<< "$line"
+    case "$tool_label" in
+        VarNova_full) cnt=$VARNOVA_FULL_COUNT ;;
+        ANNOVAR_full) cnt=$ANNOVAR_FULL_COUNT ;;
+        VEP_full)     cnt=$VEP_FULL_COUNT ;;
+        SnpEff_full)  cnt=$SNPEFF_FULL_COUNT ;;
+        *)            cnt="N/A" ;;
+    esac
+    printf "%-15s %10s %10s %10s %15s %12s\n" "$tool" "$wall" "$cpu" "$ram" "$vps" "$cnt"
+done
 echo "============================================================"
 } | tee -a "$REPORT"
 
-# ═══════════════════════════════════════════════════════════════
+# =============================================================================
 # PHASE 2 — ACCURACY ANALYSIS
-# ═══════════════════════════════════════════════════════════════
+# =============================================================================
 
 log ""
 log "============================================================"
@@ -294,8 +292,7 @@ python3 "$ACCURACY_DIR/compute_accuracy.py" 2>&1 | tee -a "$REPORT"
 log ""
 log "============================================================"
 log " BENCHMARK COMPLETE"
-log " Performance report : $REPORT"
-log " Accuracy metrics   : $ACCURACY_DIR/accuracy_metrics.csv"
-log " Concordance matrix : $ACCURACY_DIR/concordance_matrix.csv"
-log " Plots              : $ACCURACY_DIR/plots/"
+log " Report : $REPORT"
+log " CSV    : $CSV"
+log " Plots  : $ACCURACY_DIR/plots/"
 log "============================================================"

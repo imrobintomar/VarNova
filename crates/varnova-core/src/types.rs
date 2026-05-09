@@ -27,6 +27,9 @@ pub struct Variant {
     pub ref_al:  String,
     pub alt_al:  String,
     pub info:    Option<String>,
+    /// Original VCF columns 3–N (ID QUAL FILTER INFO FORMAT sample…) tab-joined.
+    /// Populated only when --passthrough is active; None otherwise.
+    pub vcf_original: Option<String>,
 }
 
 impl Variant {
@@ -99,37 +102,69 @@ pub enum FuncClass {
 }
 
 impl FuncClass {
-    pub fn as_str(&self) -> &'static str {
+    /// ANNOVAR Func.refGene value (broad category)
+    pub fn as_func_str(&self) -> &'static str {
         match self {
-            FuncClass::FrameshiftInsertion      => "frameshift_insertion",
-            FuncClass::FrameshiftDeletion       => "frameshift_deletion",
-            FuncClass::FrameshiftBlockSubstitution => "frameshift_block_substitution",
-            FuncClass::StopGain                 => "stopgain",
-            FuncClass::StopLoss                 => "stoploss",
-            FuncClass::StartLoss                => "startloss",
-            FuncClass::NonsynonymousSNV         => "nonsynonymous_SNV",
-            FuncClass::SplicingVariant          => "splicing",
-            FuncClass::SynonymousSNV            => "synonymous_SNV",
-            FuncClass::UTR5                     => "UTR5",
-            FuncClass::UTR3                     => "UTR3",
-            FuncClass::Intronic                 => "intronic",
-            FuncClass::NcRNA                    => "ncRNA",
-            FuncClass::Upstream                 => "upstream",
-            FuncClass::Downstream               => "downstream",
-            FuncClass::Intergenic               => "intergenic",
-            FuncClass::Unknown                  => "unknown",
+            FuncClass::FrameshiftInsertion         => "exonic",
+            FuncClass::FrameshiftDeletion          => "exonic",
+            FuncClass::FrameshiftBlockSubstitution => "exonic",
+            FuncClass::StopGain                    => "exonic",
+            FuncClass::StopLoss                    => "exonic",
+            FuncClass::StartLoss                   => "exonic",
+            FuncClass::NonsynonymousSNV            => "exonic",
+            FuncClass::SynonymousSNV               => "exonic",
+            FuncClass::SplicingVariant             => "splicing",
+            FuncClass::UTR5                        => "UTR5",
+            FuncClass::UTR3                        => "UTR3",
+            FuncClass::Intronic                    => "intronic",
+            FuncClass::NcRNA                       => "ncRNA_exonic",
+            FuncClass::Upstream                    => "upstream",
+            FuncClass::Downstream                  => "downstream",
+            FuncClass::Intergenic                  => "intergenic",
+            FuncClass::Unknown                     => "unknown",
         }
     }
+
+    /// ANNOVAR ExonicFunc.refGene value (specific exonic consequence)
+    pub fn as_exonic_str(&self) -> &'static str {
+        match self {
+            FuncClass::FrameshiftInsertion         => "frameshift insertion",
+            FuncClass::FrameshiftDeletion          => "frameshift deletion",
+            FuncClass::FrameshiftBlockSubstitution => "frameshift substitution",
+            FuncClass::StopGain                    => "stopgain",
+            FuncClass::StopLoss                    => "stoploss",
+            FuncClass::StartLoss                   => "startloss",
+            FuncClass::NonsynonymousSNV            => "nonsynonymous SNV",
+            FuncClass::SynonymousSNV               => "synonymous SNV",
+            _ => ".",
+        }
+    }
+
+    /// Internal tag (kept for backward compat)
+    pub fn as_str(&self) -> &'static str { self.as_func_str() }
 }
 
-/// Full annotation result for one variant
+/// Full annotation result for one variant — matches ANNOVAR multianno format
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Annotation {
     pub variant:    Variant,
     pub func:       FuncClass,
+
+    // ── ANNOVAR-compatible gene columns ──────────────────────────────────────
+    /// Func.refGene: "exonic", "intronic", "splicing", "UTR5", "UTR3", etc.
+    pub func_str:   String,
+    /// Gene.refGene: gene symbol(s), comma-separated for multi-gene overlap
     pub gene:       String,
-    pub detail:     String,  // e.g. "NM_007294:c.5266dupC:p.Q1756Pfs*74"
-    pub extra:      Vec<(String, String)>, // additional DB columns
+    /// GeneDetail.refGene: transcript:dist for intronic/splicing, empty for exonic
+    pub gene_detail: String,
+    /// ExonicFunc.refGene: "nonsynonymous SNV", "synonymous SNV", "stopgain", etc.
+    pub exonic_func: String,
+    /// AAChange.refGene: GENE:NM_xxx:exon1:c.421A>G:p.Thr141Ala (all transcripts, comma-sep)
+    pub aa_change_full: String,
+
+    // ── Legacy fields ─────────────────────────────────────────────────────────
+    pub transcript: String,
+    pub extra:      Vec<(String, String)>,
 }
 
 #[derive(Debug, Error)]

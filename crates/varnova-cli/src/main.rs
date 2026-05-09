@@ -6,7 +6,82 @@ use clap::{Parser, Subcommand};
 use rayon::prelude::*;
 
 use varnova_anno::{annotate_filter, annotate_gene};
-use varnova_io::{load_refgene, DbLookup, VcfReader};
+use varnova_io::{build_from_annovar_idx, build_from_txt, load_refgene, DbLookup, MrnaDb, VcfReader};
+use varnova_io::db_versions::check_db_versions;
+
+// ── DB path resolver ──────────────────────────────────────────────────────────
+
+/// Expand comma-separated DB specs into resolved absolute PathBufs.
+/// Bare filenames (no path separator) are looked up in `db_dir` first,
+/// then the current working directory.
+/// Resolve DB filenames to absolute paths.
+/// Clap already splits on commas via value_delimiter — each entry is one filename.
+/// Bare filenames (no directory) are looked up next to the gene DB, then CWD.
+fn resolve_db_paths(raw: &[String], db_dir: &std::path::Path) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for name in raw {
+        let name = name.trim();
+        if name.is_empty() { continue; }
+        let p = PathBuf::from(name);
+        let resolved = if p.is_absolute() || p.components().count() > 1 {
+            // explicit path — use as-is
+            p
+        } else {
+            // bare filename — look next to gene DB first
+            let sibling = db_dir.join(name);
+            if sibling.exists() {
+                sibling
+            } else {
+                p  // will fail exists() check below with a clear error
+            }
+        };
+        if !resolved.exists() {
+            anyhow::bail!(
+                "DB file not found: '{}'\nSearched in: {}\nTip: use a full path or run from the DB directory",
+                name, db_dir.display()
+            );
+        }
+        out.push(resolved);
+    }
+    Ok(out)
+}
+
+// ── mRNA FASTA resolver ───────────────────────────────────────────────────────
+
+/// Resolve mRNA FASTA path.
+/// Priority:
+///   1. Explicit --mrna-fa override
+///   2. Auto-detected from gene DB name (hg38_refGene.txt → hg38_refGeneMrna.fa)
+///   3. None — warn and fall back to nonsynonymous_SNV for all coding SNVs
+fn resolve_mrna(gene_db: &std::path::Path, override_path: Option<&PathBuf>) -> Option<PathBuf> {
+    if let Some(p) = override_path {
+        return Some(p.clone());
+    }
+
+    // auto-detect: replace .txt with Mrna.fa in the same directory
+    // hg38_refGene.txt      → hg38_refGeneMrna.fa
+    // hg38_ensGene.txt      → hg38_ensGeneMrna.fa
+    // hg38_knownGene.txt    → hg38_knownGeneMrna.fa
+    if let Some(stem) = gene_db.file_stem().and_then(|s| s.to_str()) {
+        let mrna_name = format!("{}Mrna.fa", stem);
+        let mrna_path = gene_db.with_file_name(mrna_name);
+        if mrna_path.exists() {
+            log::info!(
+                "auto-detected mRNA FASTA: {}",
+                mrna_path.display()
+            );
+            return Some(mrna_path);
+        }
+    }
+
+    log::warn!(
+        "mRNA FASTA not found for {} — coding SNVs will be classified as \
+         nonsynonymous_SNV without synonymous/stopgain distinction. \
+         Add hg38_refGeneMrna.fa alongside the gene DB to enable codon-aware annotation.",
+        gene_db.file_name().unwrap_or_default().to_str().unwrap_or("")
+    );
+    None
+}
 
 // ── CLI definition ────────────────────────────────────────────────────────────
 
@@ -70,6 +145,12 @@ enum Commands {
     /// Full pipeline: gene annotation + one or more filter DBs in one pass
     Table(TableArgs),
 
+    /// Build binary index (.vnidx) for filter databases — eliminates RAM usage
+    Index(IndexArgs),
+
+    /// Convert .txt DB to self-contained .vnidx (embeds data — .txt not needed at runtime)
+    Convert(ConvertArgs),
+
     /// Show worked examples for all subcommands
     Examples,
 }
@@ -130,6 +211,12 @@ struct GeneArgs {
     #[arg(short = 'd', long, value_name = "REFGENE_TXT")]
     db: PathBuf,
 
+    /// mRNA FASTA override — auto-detected from --db path by default
+    /// (hg38_refGene.txt → hg38_refGeneMrna.fa in the same directory)
+    /// Use this flag only if your mRNA FASTA is in a different location
+    #[arg(long, value_name = "MRNA_FA")]
+    mrna_fa: Option<PathBuf>,
+
     /// Output TSV file (omit to write to stdout)
     #[arg(short = 'o', long, value_name = "FILE")]
     out: Option<PathBuf>,
@@ -137,6 +224,12 @@ struct GeneArgs {
     /// Number of parallel threads (0 = use all available CPU cores)
     #[arg(short = 't', long, value_name = "N", default_value = "0")]
     threads: usize,
+
+    /// Disable mRNA FASTA auto-detection and codon-aware classification.
+    /// Gene annotation runs without synonymous/stopgain distinction.
+    /// Use this for pure speed benchmarking.
+    #[arg(long = "no-mrna")]
+    no_mrna: bool,
 }
 
 // ── Filter subcommand ─────────────────────────────────────────────────────────
@@ -266,15 +359,37 @@ struct TableArgs {
     #[arg(long, value_name = "REFGENE_TXT")]
     gene_db: PathBuf,
 
-    /// Filter DB file — repeat this flag for each database
-    ///
-    /// Example: --filter-db gnomad.txt --filter-db clinvar.txt
-    #[arg(long = "filter-db", value_name = "DB_TXT", num_args = 0..)]
-    filter_dbs: Vec<PathBuf>,
+    /// mRNA FASTA override — auto-detected from --gene-db path by default
+    #[arg(long, value_name = "MRNA_FA")]
+    mrna_fa: Option<PathBuf>,
 
-    /// Column label for each filter DB — must be in the same order as --filter-db
+    /// Disable mRNA auto-detection (skip codon-aware classification)
+    #[arg(long = "no-mrna")]
+    no_mrna: bool,
+
+    /// Filter DB file(s) — comma-separated list or repeated flag.
+    /// Bare filenames are resolved relative to the --gene-db directory.
     ///
-    /// Example: --label gnomAD_AF --label ClinVar
+    /// Examples:
+    ///   --filter-db hg38_dbnsfp47a.txt,hg38_gnomad41_exome.txt,hg38_clinvar_20240416.txt
+    ///   --filter-db hg38_gnomad41_exome.txt --filter-db hg38_clinvar_20240416.txt
+    #[arg(long = "filter-db", value_name = "DB", value_delimiter = ',', num_args = 0..)]
+    filter_dbs: Vec<String>,
+
+    /// Columns to extract from each filter DB (comma-separated names or 1-based indices).
+    /// Repeat in the same order as --filter-db.
+    /// Default: single score column (col 6).
+    ///
+    /// Example: --db-columns gnomad41_exome_AF,gnomad41_exome_AF_afr,gnomad41_exome_AF_eas
+    ///          --db-columns CLNSIG,CLNDN,CLNREVSTAT
+    ///          --db-columns SIFT_score,Polyphen2_HDIV_score,CADD_phred,REVEL_score
+    #[arg(long = "db-columns", value_name = "COLS", num_args = 0..)]
+    db_columns: Vec<String>,
+
+    /// Column labels — one per output column across all --filter-db entries.
+    /// If omitted, column names from the DB header are used.
+    ///
+    /// Example: --label gnomAD_AF --label gnomAD_AFR --label CLNSIG --label SIFT
     #[arg(long = "label", value_name = "LABEL", num_args = 0..)]
     labels: Vec<String>,
 
@@ -286,6 +401,16 @@ struct TableArgs {
     /// Number of parallel threads (0 = all available CPU cores)
     #[arg(short = 't', long, value_name = "N", default_value = "0")]
     threads: usize,
+
+    /// Append original VCF columns as named columns (ID, QUAL, FILTER, INFO, FORMAT, samples)
+    #[arg(long = "passthrough")]
+    passthrough: bool,
+
+    /// Directory containing self-contained .vnidx files (built with 'varnova convert').
+    /// When set, VarNova reads ONLY from .vnidx — the .txt files are not accessed at all.
+    /// RAM drops from 15+ GB to ~500 MB.
+    #[arg(long = "cache-dir", value_name = "DIR")]
+    cache_dir: Option<PathBuf>,
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────────
@@ -307,7 +432,9 @@ fn main() -> Result<()> {
         Commands::Gene(args)   => run_gene(args),
         Commands::Filter(args) => run_filter(args),
         Commands::Table(args)  => run_table(args),
-        Commands::Examples     => { run_examples(); Ok(()) }
+        Commands::Index(args)   => run_index(args),
+        Commands::Convert(args) => run_convert(args),
+        Commands::Examples      => { run_examples(); Ok(()) }
     }
 }
 
@@ -325,9 +452,24 @@ fn run_gene(args: GeneArgs) -> Result<()> {
     let index = load_refgene(&args.db)?;
     log::info!(
         "index built: {} transcripts across {} chromosomes",
-        index.transcript_count(),
-        index.chrom_count()
+        index.transcript_count(), index.chrom_count()
     );
+
+    // resolve mRNA FASTA (skip if --no-mrna)
+    let mrna_db = if args.no_mrna {
+        log::info!("codon-aware classification: OFF (--no-mrna)");
+        None
+    } else {
+        match resolve_mrna(&args.db, args.mrna_fa.as_ref()) {
+            Some(p) => {
+                log::info!("loading mRNA FASTA: {}", p.display());
+                let db = MrnaDb::load(&p)?;
+                log::info!("codon-aware classification: ON ({} transcripts)", db.len());
+                Some(db)
+            }
+            None => None,
+        }
+    };
 
     let stdout = io::stdout();
     let mut writer: Box<dyn Write> = match args.out {
@@ -338,25 +480,20 @@ fn run_gene(args: GeneArgs) -> Result<()> {
         None => Box::new(BufWriter::new(stdout.lock())),
     };
 
-    // header
-    writeln!(writer, "CHROM\tSTART\tEND\tREF\tALT\tFUNC\tGENE\tDETAIL")?;
+    writeln!(writer, "Chr\tStart\tEnd\tRef\tAlt\tFunc.refGene\tGene.refGene\tGeneDetail.refGene\tExonicFunc.refGene\tAAChange.refGene")?;
 
     let mut vcf = VcfReader::open(&args.input)?;
     let mut count = 0usize;
 
     while let Some(variant) = vcf.next_variant()? {
-        let anno = annotate_gene(&variant, &index);
+        let anno = annotate_gene(&variant, &index, mrna_db.as_ref());
         writeln!(
             writer,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            anno.variant.chrom,
-            anno.variant.start,
-            anno.variant.end,
-            anno.variant.ref_al,
-            anno.variant.alt_al,
-            anno.func.as_str(),
-            anno.gene,
-            anno.detail,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            anno.variant.chrom, anno.variant.start, anno.variant.end,
+            anno.variant.ref_al, anno.variant.alt_al,
+            anno.func_str, anno.gene, anno.gene_detail,
+            anno.exonic_func, anno.aa_change_full,
         )?;
         count += 1;
         if count % 100_000 == 0 {
@@ -372,7 +509,7 @@ fn run_gene(args: GeneArgs) -> Result<()> {
 
 fn run_filter(args: FilterArgs) -> Result<()> {
     log::info!("loading filter DB: {}", args.db.display());
-    let db = DbLookup::open(&args.db)?;
+    let mut db = DbLookup::open(&args.db)?;
 
     let stdout = io::stdout();
     let mut writer: Box<dyn Write> = match args.out {
@@ -389,7 +526,8 @@ fn run_filter(args: FilterArgs) -> Result<()> {
     let mut count = 0usize;
 
     while let Some(variant) = vcf.next_variant()? {
-        let result = annotate_filter(&variant, &db);
+        let result = annotate_filter(&variant, &mut db, &[0]);
+        let score = result.values.first().map(String::as_str).unwrap_or(".");
         writeln!(
             writer,
             "{}\t{}\t{}\t{}\t{}\t{}\t{}",
@@ -398,7 +536,7 @@ fn run_filter(args: FilterArgs) -> Result<()> {
             result.variant.end,
             result.variant.ref_al,
             result.variant.alt_al,
-            result.score,
+            score,
             if result.matched { "YES" } else { "NO" },
         )?;
         count += 1;
@@ -424,50 +562,117 @@ fn run_table(args: TableArgs) -> Result<()> {
 
     let n_samples = args.inputs.len();
 
-    // ── resolve labels ───────────────────────────────────────────────────────
-    let labels: Vec<String> = if args.labels.is_empty() {
-        args.filter_dbs
-            .iter()
-            .map(|p| {
-                p.file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("DB")
-                    .to_string()
-            })
-            .collect()
-    } else {
-        args.labels.clone()
-    };
 
     // ── LOAD GENE DB ONCE ────────────────────────────────────────────────────
     log::info!("loading gene DB: {}", args.gene_db.display());
     let index = load_refgene(&args.gene_db)?;
     log::info!(
         "gene index ready: {} transcripts, {} chromosomes",
-        index.transcript_count(),
-        index.chrom_count()
+        index.transcript_count(), index.chrom_count()
     );
+
+    // check for outdated DBs (at most once per week, non-blocking)
+    if let Some(db_dir) = args.gene_db.parent() {
+        check_db_versions(db_dir);
+    }
+
+    // ── LOAD mRNA DB ONCE (skip if --no-mrna) ────────────────────────────────
+    let mrna_db = if args.no_mrna {
+        log::info!("codon-aware classification: OFF (--no-mrna)");
+        None
+    } else {
+        match resolve_mrna(&args.gene_db, args.mrna_fa.as_ref()) {
+            Some(p) => {
+                log::info!("loading mRNA FASTA: {}", p.display());
+                let db = MrnaDb::load(&p)?;
+                log::info!("codon-aware classification: ON ({} transcripts)", db.len());
+                Some(db)
+            }
+            None => None,
+        }
+    };
+
+    // ── RESOLVE FILTER DB PATHS ───────────────────────────────────────────────
+    // Comma-separated entries are split; bare filenames resolved next to gene DB
+    let db_dir = args.gene_db
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+
+    let filter_paths = resolve_db_paths(&args.filter_dbs, db_dir)?;
 
     // ── LOAD ALL FILTER DBs ONCE ─────────────────────────────────────────────
     log::info!("loading {} filter DB(s) — this happens once for all {} samples...",
-        args.filter_dbs.len(), n_samples);
+        filter_paths.len(), n_samples);
 
-    let dbs: Vec<DbLookup> = args
-        .filter_dbs
+    let cache_dir = args.cache_dir.as_deref();
+
+    let mut dbs: Vec<DbLookup> = filter_paths
         .iter()
         .map(|p| {
             log::info!("  indexing: {}", p.file_name().unwrap_or_default().to_string_lossy());
-            let db = DbLookup::open(p);
+            let db = DbLookup::open_with_cache(p, cache_dir);
             log::info!("  done: {}", p.file_name().unwrap_or_default().to_string_lossy());
             db
         })
         .collect::<Result<_>>()?;
 
+    // ── resolve column specs per DB ──────────────────────────────────────────
+    // col_specs[i] = Vec<(col_name, source_idx)>
+    // Default when --db-columns is omitted: ALL columns from the DB (score + all extra)
+    // Override with --db-columns to select specific columns by name or number
+    let col_specs: Vec<Vec<(String, usize)>> = dbs
+        .iter()
+        .enumerate()
+        .map(|(i, db)| {
+            let spec = args.db_columns.get(i).map(String::as_str).unwrap_or("");
+            if spec.is_empty() {
+                // default: all columns — score (idx 0) + every extra column
+                // determine count from headers (headers[5] = score, headers[6..] = extra)
+                let n_extra = if db.headers.len() > 5 { db.headers.len() - 5 } else { 1 };
+                (0..n_extra)
+                    .map(|idx| {
+                        // label from DB header or fallback "col_N"
+                        let name = db.headers
+                            .get(idx + 5)  // headers[5]=score, headers[6]=extra[0]…
+                            .cloned()
+                            .unwrap_or_else(|| format!("col_{}", idx + 6));
+                        (name, idx)
+                    })
+                    .collect()
+            } else {
+                db.resolve_columns(spec)
+            }
+        })
+        .collect();
+
+    // ── build output header from --label overrides or DB column names ─────────
+    // --label applies to the whole DB block (all its columns get that prefix)
+    // If no --label for a DB, column names come directly from the DB header
+    let mut all_col_labels: Vec<String> = Vec::new();
+    for (i, specs) in col_specs.iter().enumerate() {
+        let user_label = args.labels.get(i).cloned();
+        for (col_name, _) in specs.iter() {
+            let label = match &user_label {
+                // if user gave a label AND there's only one column → use it directly
+                Some(base) if specs.len() == 1 => base.clone(),
+                // if user gave a label AND multiple columns → prefix each with the label
+                Some(base) => format!("{base}_{col_name}"),
+                // no label override → use the column name from the DB header
+                None => col_name.clone(),
+            };
+            all_col_labels.push(label);
+        }
+    }
+
     log::info!("all DBs loaded — now annotating {} sample(s)", n_samples);
 
-    // ── header line (same for every sample) ─────────────────────────────────
-    let db_headers = labels.join("\t");
-    let header = format!("CHROM\tSTART\tEND\tREF\tALT\tFUNC\tGENE\tDETAIL\t{db_headers}");
+    // ── build base header ─────────────────────────────────────────────────────
+    let db_headers = all_col_labels.join("\t");
+    let base_header = format!(
+        "Chr\tStart\tEnd\tRef\tAlt\tFunc.refGene\tGene.refGene\tGeneDetail.refGene\tExonicFunc.refGene\tAAChange.refGene\t{db_headers}"
+    );
+    // passthrough header resolved per-VCF file (sample names differ); built in loop below
+    let passthrough = args.passthrough;
 
     // ── output directory ─────────────────────────────────────────────────────
     if let Some(ref d) = args.out_dir {
@@ -499,33 +704,72 @@ fn run_table(args: TableArgs) -> Result<()> {
             }
         };
 
-        writeln!(writer, "{header}")?;
-
         let mut vcf   = VcfReader::open(vcf_path)?;
+
+        // build full header — base + optional passthrough columns (named from VCF #CHROM line)
+        let full_header = if passthrough && !vcf.passthrough_headers.is_empty() {
+            format!("{}\t{}", base_header, vcf.passthrough_headers.join("\t"))
+        } else {
+            base_header.clone()
+        };
+        writeln!(writer, "{full_header}")?;
+
         let mut count = 0usize;
 
         while let Some(variant) = vcf.next_variant()? {
-            let anno = annotate_gene(&variant, &index);
+            let anno = annotate_gene(&variant, &index, mrna_db.as_ref());
 
-            // query all filter DBs in parallel
-            let scores: Vec<String> = dbs
-                .par_iter()
-                .map(|db| annotate_filter(&variant, db).score)
-                .collect();
+            // parallel when all DBs are in RAM (HashMap) — no disk contention
+            // sequential when any DB reads from disk — block cache reduces seeks
+            let all_in_memory = dbs.iter().all(|db| db.is_in_memory());
 
-            writeln!(
-                writer,
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                anno.variant.chrom,
-                anno.variant.start,
-                anno.variant.end,
-                anno.variant.ref_al,
-                anno.variant.alt_al,
-                anno.func.as_str(),
-                anno.gene,
-                anno.detail,
-                scores.join("\t"),
-            )?;
+            let db_values: Vec<String> = if all_in_memory {
+                dbs.par_iter_mut()
+                    .zip(col_specs.par_iter())
+                    .flat_map(|(db, specs)| {
+                        let idxs: Vec<usize> = specs.iter().map(|&(_, i)| i).collect();
+                        annotate_filter(&variant, db, &idxs).values
+                    })
+                    .collect()
+            } else {
+                dbs.iter_mut()
+                    .zip(col_specs.iter())
+                    .flat_map(|(db, specs)| {
+                        let idxs: Vec<usize> = specs.iter().map(|&(_, i)| i).collect();
+                        annotate_filter(&variant, db, &idxs).values
+                    })
+                    .collect()
+            };
+
+            // build row — append passthrough VCF fields if requested
+            let passthrough_str = if passthrough {
+                variant.vcf_original.as_deref().unwrap_or(".")
+            } else {
+                ""
+            };
+
+            if passthrough && !passthrough_str.is_empty() {
+                writeln!(
+                    writer,
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    anno.variant.chrom, anno.variant.start, anno.variant.end,
+                    anno.variant.ref_al, anno.variant.alt_al,
+                    anno.func_str, anno.gene, anno.gene_detail,
+                    anno.exonic_func, anno.aa_change_full,
+                    db_values.join("\t"),
+                    passthrough_str,
+                )?;
+            } else {
+                writeln!(
+                    writer,
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    anno.variant.chrom, anno.variant.start, anno.variant.end,
+                    anno.variant.ref_al, anno.variant.alt_al,
+                    anno.func_str, anno.gene, anno.gene_detail,
+                    anno.exonic_func, anno.aa_change_full,
+                    db_values.join("\t"),
+                )?;
+            }
 
             count += 1;
             if count % 100_000 == 0 {
@@ -538,6 +782,191 @@ fn run_table(args: TableArgs) -> Result<()> {
     }
 
     log::info!("all {} samples complete", n_samples);
+    Ok(())
+}
+
+// ── Index subcommand ──────────────────────────────────────────────────────────
+
+#[derive(Parser)]
+#[command(
+    about = "Build binary index (.vnidx) to eliminate RAM usage for filter databases",
+    long_about = "\
+Converts ANNOVAR .idx files to VarNova binary indexes (.vnidx).
+
+After building, VarNova automatically uses .vnidx instead of loading
+the .idx into RAM. RAM drops from 15+ GB to ~500 MB regardless of
+how many databases are used.
+
+The .vnidx file is placed alongside the database (.txt) file.
+Build once, use forever — only rebuild when the database is updated.
+
+EXAMPLES:
+  # Index a single database
+  varnova index humandb/hg38_dbnsfp47a.txt
+
+  # Index all databases in a directory
+  varnova index --all humandb/
+
+  # Check which databases need indexing
+  varnova index --check humandb/",
+)]
+struct IndexArgs {
+    /// Database .txt files to index (space-separated or wildcard)
+    #[arg(value_name = "DB_TXT", num_args = 0..)]
+    files: Vec<PathBuf>,
+
+    /// Index all .txt files in a directory that have an .idx sidecar
+    #[arg(long, value_name = "DIR")]
+    all: Option<PathBuf>,
+
+    /// Show which databases lack .vnidx (no files are modified)
+    #[arg(long)]
+    check: bool,
+}
+
+fn run_index(args: IndexArgs) -> Result<()> {
+    // resolve file list — works for --all, --check <dir>, or explicit files
+    let scan_dir = args.all.clone().or_else(|| {
+        // if --check was given a directory as a positional arg, scan it
+        if args.check && args.files.len() == 1 && args.files[0].is_dir() {
+            Some(args.files[0].clone())
+        } else {
+            None
+        }
+    });
+
+    let files: Vec<PathBuf> = if let Some(dir) = scan_dir {
+        std::fs::read_dir(&dir)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension().map(|e| e == "txt").unwrap_or(false)
+                    && p.with_file_name(format!(
+                        "{}.idx",
+                        p.file_name().unwrap().to_str().unwrap()
+                    )).exists()
+            })
+            .collect()
+    } else {
+        args.files.clone()
+    };
+
+    if files.is_empty() {
+        println!("No .txt database files specified. Use --all <dir> or list files.");
+        return Ok(());
+    }
+
+    for db_path in &files {
+        let name = db_path.file_name().unwrap().to_str().unwrap();
+        let idx_path   = db_path.with_file_name(format!("{name}.idx"));
+        let vnidx_path = db_path.with_file_name(format!("{name}.vnidx"));
+
+        if args.check {
+            if vnidx_path.exists() {
+                let mb = vnidx_path.metadata().map(|m| m.len() as f64/1_048_576.0).unwrap_or(0.0);
+                println!("  OK      {name}  ({:.1} MB .vnidx)", mb);
+            } else if idx_path.exists() {
+                println!("  MISSING {name}  → run: varnova index {}", db_path.display());
+            } else {
+                println!("  NO IDX  {name}  (no .idx to convert)");
+            }
+            continue;
+        }
+
+        if !idx_path.exists() {
+            log::warn!("no .idx for {name} — skipping");
+            continue;
+        }
+
+        if vnidx_path.exists() {
+            println!("  skip    {name} (.vnidx already exists)");
+            continue;
+        }
+
+        print!("  building {name}.vnidx ... ");
+        let t0 = std::time::Instant::now();
+        build_from_annovar_idx(&idx_path, &vnidx_path)
+            .with_context(|| format!("failed to build index for {name}"))?;
+        let mb = vnidx_path.metadata().map(|m| m.len() as f64/1_048_576.0).unwrap_or(0.0);
+        println!("done  ({:.1} MB, {:.1}s)", mb, t0.elapsed().as_secs_f32());
+    }
+
+    if !args.check {
+        println!("\nAll indexes built. VarNova will now use .vnidx automatically.");
+        println!("Re-run 'varnova index --check <dir>' to verify.");
+    }
+    Ok(())
+}
+
+// ── Convert subcommand ────────────────────────────────────────────────────────
+
+#[derive(Parser)]
+#[command(
+    about = "Convert a .txt DB to self-contained .vnidx — .txt NOT needed at runtime",
+    long_about = "\
+Reads a plain ANNOVAR .txt database and its .idx sidecar and produces
+a self-contained .vnidx file that embeds both the index AND the data.
+
+After conversion, VarNova reads ONLY the .vnidx file. The .txt is
+never accessed at runtime. RAM drops from 15+ GB to ~500 MB.
+
+The .vnidx is stored in --out-dir (default: current directory).
+Use --cache-dir in 'varnova table' to point to that directory.
+
+EXAMPLE:
+  # Convert all DBs to ~/varnova_cache/
+  varnova convert humandb/hg38_dbnsfp47a.txt     --out-dir ~/varnova_cache/
+  varnova convert humandb/hg38_gnomad41_exome.txt --out-dir ~/varnova_cache/
+  varnova convert humandb/hg38_clinvar_20240416.txt --out-dir ~/varnova_cache/
+
+  # Run with zero-RAM DB access
+  varnova table -i sample.vcf \\
+    --gene-db humandb/hg38_refGene.txt \\
+    --filter-db hg38_dbnsfp47a.txt,hg38_gnomad41_exome.txt,hg38_clinvar.txt \\
+    --cache-dir ~/varnova_cache/ \\
+    --out-dir results/ -v",
+)]
+struct ConvertArgs {
+    /// .txt database file(s) to convert (space-separated)
+    #[arg(value_name = "DB_TXT", num_args = 1..)]
+    files: Vec<PathBuf>,
+
+    /// Output directory for .vnidx files (default: same directory as input)
+    #[arg(long = "out-dir", value_name = "DIR")]
+    out_dir: Option<PathBuf>,
+}
+
+fn run_convert(args: ConvertArgs) -> Result<()> {
+    for db_path in &args.files {
+        let name = db_path.file_name().unwrap().to_str().unwrap();
+        let idx_path = db_path.with_file_name(format!("{name}.idx"));
+
+        if !idx_path.exists() {
+            anyhow::bail!("no .idx for {name} — cannot convert without .idx sidecar");
+        }
+
+        let out_dir = args.out_dir.as_deref()
+            .unwrap_or_else(|| db_path.parent().unwrap_or(std::path::Path::new(".")));
+        std::fs::create_dir_all(out_dir)?;
+        let out_path = out_dir.join(format!("{name}.vnidx"));
+
+        if out_path.exists() {
+            println!("  skip    {name}.vnidx (already exists, delete to rebuild)");
+            continue;
+        }
+
+        let db_gb = db_path.metadata().map(|m| m.len() as f64 / 1e9).unwrap_or(0.0);
+        print!("  converting {name} ({:.1} GB) → {}.vnidx ... ", db_gb, name);
+        let _ = std::io::stdout().flush();
+
+        let t0 = std::time::Instant::now();
+        build_from_txt(db_path, &idx_path, &out_path)
+            .with_context(|| format!("failed to convert {name}"))?;
+        let out_gb = out_path.metadata().map(|m| m.len() as f64 / 1e9).unwrap_or(0.0);
+        println!("done  ({:.1} GB, {:.0}s)", out_gb, t0.elapsed().as_secs_f32());
+    }
+    println!("\nNow run with: varnova table --cache-dir {} ...",
+             args.out_dir.as_deref().unwrap_or(std::path::Path::new(".")).display());
     Ok(())
 }
 

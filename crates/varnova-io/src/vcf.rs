@@ -6,9 +6,11 @@ use anyhow::{Context, Result};
 use varnova_core::types::Variant;
 
 pub struct VcfReader {
-    reader: BufReader<File>,
+    reader:   BufReader<File>,
     pub samples: Vec<String>,
     line_buf: String,
+    /// Column names for the passthrough fields (ID QUAL FILTER INFO FORMAT sample…)
+    pub passthrough_headers: Vec<String>,
 }
 
 impl VcfReader {
@@ -18,31 +20,34 @@ impl VcfReader {
         let mut reader = BufReader::new(file);
 
         let mut samples = Vec::new();
+        let mut passthrough_headers: Vec<String> = Vec::new();
         let mut line_buf = String::new();
 
         // scan header lines
         loop {
             line_buf.clear();
             let n = reader.read_line(&mut line_buf)?;
-            if n == 0 {
-                break;
-            }
+            if n == 0 { break; }
             let trimmed = line_buf.trim_end();
-            if trimmed.starts_with("##") {
-                continue;
-            }
+            if trimmed.starts_with("##") { continue; }
             if trimmed.starts_with('#') {
-                // #CHROM line
-                let fields: Vec<&str> = trimmed.splitn(10, '\t').collect();
+                // #CHROM POS ID REF ALT QUAL FILTER INFO [FORMAT [samples...]]
+                let fields: Vec<&str> = trimmed.split('\t').collect();
                 if fields.len() > 9 {
                     samples = fields[9..].iter().map(|s| s.to_string()).collect();
+                }
+                // passthrough headers = col 2 onwards: ID QUAL FILTER INFO FORMAT samples
+                if fields.len() > 2 {
+                    passthrough_headers = fields[2..].iter().map(|s| {
+                        s.trim_start_matches('#').to_string()
+                    }).collect();
                 }
                 break;
             }
         }
 
         line_buf.clear();
-        Ok(Self { reader, samples, line_buf })
+        Ok(Self { reader, samples, line_buf, passthrough_headers })
     }
 
     /// Returns the next variant, or None at EOF.
@@ -59,7 +64,8 @@ impl VcfReader {
                 continue;
             }
 
-            let fields: Vec<&str> = line.splitn(9, '\t').collect();
+            // split with no limit to capture all sample columns for passthrough
+            let fields: Vec<&str> = line.split('\t').collect();
             if fields.len() < 5 {
                 continue;
             }
@@ -71,6 +77,14 @@ impl VcfReader {
             let ref_al = fields[3].to_uppercase();
             let alt_field = fields[4];
             let info = fields.get(7).map(|s| s.to_string());
+
+            // original VCF fields from col 3 onwards (ID QUAL FILTER INFO FORMAT samples)
+            // stored for --passthrough output
+            let vcf_original = if fields.len() > 2 {
+                Some(fields[2..].join("\t"))
+            } else {
+                None
+            };
 
             // handle multi-allelic: split on comma, emit first alt
             let alt_al = alt_field
@@ -94,36 +108,70 @@ impl VcfReader {
                 ref_al: ref_norm,
                 alt_al: alt_norm,
                 info,
+                vcf_original,
             }));
         }
     }
 }
 
 /// Convert VCF 1-based POS + REF/ALT to ANNOVAR-style coordinates.
-/// VCF is left-aligned; ANNOVAR uses different conventions for indels.
+///
+/// Left-trim shared prefix bases (VCF anchor base convention) then apply
+/// ANNOVAR's indel representation:
+///   insertion  → start=end=pos_after_anchor, ref="-", alt=inserted_bases
+///   deletion   → start=first_deleted, end=last_deleted, ref=deleted, alt="-"
+///   SNV/MNV    → start=pos, end=pos+len-1, ref/alt unchanged
 fn normalize_vcf_alleles(
     pos: u32,
     ref_al: &str,
     alt_al: &str,
 ) -> (u32, u32, String, String) {
-    if ref_al.len() == alt_al.len() {
-        // SNV or MNV (block substitution)
-        let end = pos + ref_al.len() as u32 - 1;
-        return (pos, end, ref_al.to_string(), alt_al.to_string());
+    // left-trim shared prefix (VCF anchor base)
+    let shared = ref_al
+        .bytes()
+        .zip(alt_al.bytes())
+        .take_while(|(r, a)| r == a)
+        .count();
+
+    let trimmed_pos = pos + shared as u32;
+    let ref_trim    = &ref_al[shared..];
+    let alt_trim    = &alt_al[shared..];
+
+    // right-trim shared suffix
+    let shared_sfx = ref_trim
+        .bytes()
+        .rev()
+        .zip(alt_trim.bytes().rev())
+        .take_while(|(r, a)| r == a)
+        .count();
+    let ref_core = &ref_trim[..ref_trim.len() - shared_sfx];
+    let alt_core = &alt_trim[..alt_trim.len() - shared_sfx];
+
+    if ref_core.is_empty() && alt_core.is_empty() {
+        // degenerate: fully identical after trimming
+        return (trimmed_pos, trimmed_pos, ref_al.to_string(), alt_al.to_string());
     }
 
-    if ref_al.len() < alt_al.len() {
-        // insertion: remove shared prefix
-        let ins = &alt_al[ref_al.len()..];
-        // ANNOVAR: start = end = pos, ref = '-', alt = inserted bases
-        return (pos, pos, "-".to_string(), ins.to_string());
+    if ref_core.len() == alt_core.len() {
+        // SNV or MNV
+        let end = trimmed_pos + ref_core.len() as u32 - 1;
+        return (trimmed_pos, end, ref_core.to_string(), alt_core.to_string());
     }
 
-    // deletion: remove shared prefix
-    let del = &ref_al[alt_al.len()..];
-    let start = pos + alt_al.len() as u32;
-    let end   = start + del.len() as u32 - 1;
-    (start, end, del.to_string(), "-".to_string())
+    if ref_core.is_empty() {
+        // pure insertion — use anchor position (pos) to match ANNOVAR convention
+        return (pos, pos, "-".to_string(), alt_core.to_string());
+    }
+
+    if alt_core.is_empty() {
+        // pure deletion after trimming
+        let end = trimmed_pos + ref_core.len() as u32 - 1;
+        return (trimmed_pos, end, ref_core.to_string(), "-".to_string());
+    }
+
+    // complex indel (substitution of different lengths)
+    let end = trimmed_pos + ref_core.len() as u32 - 1;
+    (trimmed_pos, end, ref_core.to_string(), alt_core.to_string())
 }
 
 /// Simpler: read whole VCF into a Vec<Variant> (for small files / testing)

@@ -1,0 +1,288 @@
+use varnova_core::codon::translate;
+use varnova_core::types::{FuncClass, Strand, Transcript, Variant};
+use varnova_io::mrna::MrnaDb;
+
+/// Full codon-aware annotation for a coding SNV.
+pub struct ExonicAnnotation {
+    pub func:    FuncClass,
+    /// HGVS-like detail: NM_007294:c.5266A>G:p.Lys1756Arg
+    pub detail:  String,
+}
+
+/// Classify a coding SNV using the mRNA sequence.
+/// Returns None if:
+///   - variant is not a single-base substitution
+///   - transcript not found in mRNA DB
+///   - position cannot be mapped to a codon
+pub fn classify_coding_snv(
+    variant: &Variant,
+    tx: &Transcript,
+    mrna_db: &MrnaDb,
+) -> Option<ExonicAnnotation> {
+    // only single-base substitutions
+    if variant.ref_al.len() != 1
+        || variant.alt_al.len() != 1
+        || variant.ref_al == "-"
+        || variant.alt_al == "-"
+    {
+        return None;
+    }
+
+    let mrna = mrna_db.get(&tx.name)?;
+
+    let (mrna_pos, cds_mrna_start) = calc_positions(variant.start, tx)?;
+
+    // variant is in UTR — not a coding SNV
+    if mrna_pos < cds_mrna_start {
+        return None;
+    }
+
+    let cds_pos   = mrna_pos - cds_mrna_start + 1; // 1-based position in CDS
+    let codon_idx = (cds_pos - 1) / 3;             // 0-based codon index
+    let frame     = (cds_pos - 1) % 3;             // 0-based position within codon
+
+    // extract reference codon from mRNA
+    let codon_start = (cds_mrna_start - 1) + codon_idx * 3;
+    if codon_start as usize + 2 >= mrna.len() {
+        return None;
+    }
+    let ref_codon: [u8; 3] = [
+        mrna[codon_start as usize],
+        mrna[codon_start as usize + 1],
+        mrna[codon_start as usize + 2],
+    ];
+
+    // build alternate codon — complement on minus strand
+    let alt_base = {
+        let b = variant.alt_al.as_bytes()[0].to_ascii_uppercase();
+        if tx.strand == Strand::Minus { complement(b) } else { b }
+    };
+    let mut alt_codon = ref_codon;
+    alt_codon[frame as usize] = alt_base;
+
+    let mito  = tx.chrom == "M" || tx.chrom == "MT";
+    let aa_ref = translate(&ref_codon, mito);
+    let aa_alt = translate(&alt_codon, mito);
+    let aa_pos = codon_idx + 1; // 1-based
+
+    let func = if codon_idx == 0 && aa_ref == b'M' && aa_alt != b'M' {
+        FuncClass::StartLoss
+    } else if aa_ref != b'*' && aa_alt == b'*' {
+        FuncClass::StopGain
+    } else if aa_ref == b'*' && aa_alt != b'*' {
+        FuncClass::StopLoss
+    } else if aa_ref == aa_alt {
+        FuncClass::SynonymousSNV
+    } else {
+        FuncClass::NonsynonymousSNV
+    };
+
+    let tx_id = tx.name.split('#').next().unwrap_or(&tx.name);
+
+    // HGVS-like detail string
+    // DNA: c.123A>G  (position in CDS, ref base on coding strand, alt base)
+    // Protein: p.Lys41Arg
+    let ref_base_coding = if tx.strand == Strand::Minus {
+        complement(variant.ref_al.as_bytes()[0].to_ascii_uppercase()) as char
+    } else {
+        variant.ref_al.as_bytes()[0].to_ascii_uppercase() as char
+    };
+    let alt_base_coding = if tx.strand == Strand::Minus {
+        complement(variant.alt_al.as_bytes()[0].to_ascii_uppercase()) as char
+    } else {
+        variant.alt_al.as_bytes()[0].to_ascii_uppercase() as char
+    };
+
+    let detail = format!(
+        "{}:c.{}{}>{};p.{}{}{}",
+        tx_id,
+        cds_pos,
+        ref_base_coding,
+        alt_base_coding,
+        aa3(aa_ref),
+        aa_pos,
+        aa3(aa_alt),
+    );
+
+    Some(ExonicAnnotation { func, detail })
+}
+
+// ── helpers ───────────────────────────────────────────────────────────────────
+
+/// Returns (mrna_pos, cds_mrna_start) — both 1-based positions in the mRNA.
+///
+/// mrna_pos      = position of the genomic variant in the mRNA sequence
+/// cds_mrna_start = position where the CDS starts in the mRNA sequence
+fn calc_positions(genomic_pos: u32, tx: &Transcript) -> Option<(u32, u32)> {
+    match tx.strand {
+        Strand::Plus => {
+            let mrna_pos = genomic_to_mrna_plus(genomic_pos, &tx.exons)?;
+            let cds_start = genomic_to_mrna_plus(tx.cds_start, &tx.exons)?;
+            Some((mrna_pos, cds_start))
+        }
+        Strand::Minus => {
+            let mrna_pos   = genomic_to_mrna_minus(genomic_pos, &tx.exons)?;
+            // for minus strand, CDS "start" in mRNA coords = cds_end in genomic
+            let cds_start  = genomic_to_mrna_minus(tx.cds_end, &tx.exons)?;
+            Some((mrna_pos, cds_start))
+        }
+    }
+}
+
+/// Convert a genomic position to a 1-based mRNA position on the + strand.
+fn genomic_to_mrna_plus(pos: u32, exons: &[(u32, u32)]) -> Option<u32> {
+    let mut offset = 0u32;
+    for &(es, ee) in exons {
+        if pos >= es && pos <= ee {
+            return Some(offset + (pos - es) + 1);
+        }
+        offset += ee - es + 1;
+    }
+    None
+}
+
+/// Convert a genomic position to a 1-based mRNA position on the − strand.
+/// On the minus strand the mRNA runs right→left in genomic coords.
+fn genomic_to_mrna_minus(pos: u32, exons: &[(u32, u32)]) -> Option<u32> {
+    let mut offset = 0u32;
+    for &(es, ee) in exons.iter().rev() {
+        if pos >= es && pos <= ee {
+            return Some(offset + (ee - pos) + 1);
+        }
+        offset += ee - es + 1;
+    }
+    None
+}
+
+fn complement(b: u8) -> u8 {
+    match b {
+        b'A' => b'T', b'T' => b'A', b'G' => b'C', b'C' => b'G', _ => b'N',
+    }
+}
+
+fn aa3(aa: u8) -> &'static str {
+    match aa {
+        b'A' => "Ala", b'R' => "Arg", b'N' => "Asn", b'D' => "Asp",
+        b'C' => "Cys", b'E' => "Glu", b'Q' => "Gln", b'G' => "Gly",
+        b'H' => "His", b'I' => "Ile", b'L' => "Leu", b'K' => "Lys",
+        b'M' => "Met", b'F' => "Phe", b'P' => "Pro", b'S' => "Ser",
+        b'T' => "Thr", b'W' => "Trp", b'Y' => "Tyr", b'V' => "Val",
+        b'*' => "Ter", _   => "???",
+    }
+}
+
+// ── tests ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use varnova_core::types::{Strand, Transcript};
+
+    fn make_tx(strand: Strand, exons: Vec<(u32, u32)>, cds_start: u32, cds_end: u32) -> Transcript {
+        Transcript {
+            name:      "NM_TEST#1#100".to_string(),
+            gene:      "TEST".to_string(),
+            chrom:     "1".to_string(),
+            strand,
+            tx_start:  exons[0].0,
+            tx_end:    exons.last().unwrap().1,
+            cds_start,
+            cds_end,
+            cds_len:   0,
+            mrna_len:  0,
+            exons,
+        }
+    }
+
+    struct FakeMrna(Vec<u8>);
+    impl FakeMrna {
+        // Build mRNA with given sequence accessible via get("NM_TEST")
+        fn db(seq: &[u8]) -> MrnaDbMock { MrnaDbMock(seq.to_vec()) }
+    }
+
+    struct MrnaDbMock(Vec<u8>);
+    impl MrnaDbMock {
+        fn get(&self, _name: &str) -> Option<&[u8]> { Some(&self.0) }
+    }
+
+    #[test]
+    fn test_mrna_pos_plus_strand() {
+        // exon 1: 100-200, exon 2: 300-400
+        let exons = vec![(100u32, 200u32), (300u32, 400u32)];
+        // genomic 150 → mrna position 51 (0+50+1)
+        let pos = genomic_to_mrna_plus(150, &exons).unwrap();
+        assert_eq!(pos, 51);
+        // genomic 305 → mrna position 107 (101 from exon1 + 6)
+        let pos = genomic_to_mrna_plus(305, &exons).unwrap();
+        assert_eq!(pos, 107);
+    }
+
+    #[test]
+    fn test_mrna_pos_minus_strand() {
+        let exons = vec![(100u32, 200u32), (300u32, 400u32)];
+        // minus strand: mRNA runs from 400 downward
+        // genomic 395 → mrna pos 1+0+5+1 = wrong, let me think
+        // exons.rev() = [(300,400), (100,200)]
+        // pos=395 in (300,400): offset=0, mrna = 0 + (400-395) + 1 = 6
+        let pos = genomic_to_mrna_minus(395, &exons).unwrap();
+        assert_eq!(pos, 6);
+    }
+
+    #[test]
+    fn test_synonymous_detection() {
+        // ATG (Met) → ATG is impossible with one base change
+        // Test: TTT (Phe) codon, change pos 3: TTT→TTC = still Phe = synonymous
+        // mRNA: [UTR 10 bases] [CDS starts] TTT...
+        // UTR: AAAAAAAAAA (10) then TTT = positions 11,12,13 in mRNA
+        // CDS starts at mRNA pos 11 → genomic pos 111 in plus-strand exon (100,200)
+        // cds_start=111 genomically, variant at 111 = first base of first codon
+        // exon: genomic 100-200
+        // CDS starts at genomic 110 → mRNA position 11 (1-based) → index 10 (0-based)
+        // mRNA layout: 10 A's (UTR, indices 0-9) + TTT + AAA + GGG (CDS, indices 10-18)
+        let exons     = vec![(100u32, 200u32)];
+        let cds_start = 110u32;
+        let tx = make_tx(Strand::Plus, exons, cds_start, 199);
+
+        let mut mrna = vec![b'A'; 10]; // 10-base UTR
+        mrna.extend_from_slice(b"TTTAAAGGG"); // TTT=Phe, AAA=Lys, GGG=Gly
+        let db = MrnaDbMock(mrna);
+
+        // variant: pos 112 (3rd base of first codon), T→C
+        // genomic 110=T, 111=T, 112=T  →  TTT→TTC = Phe→Phe = synonymous
+        let variant = Variant {
+            chrom:  "1".to_string(),
+            start:  112,
+            end:    112,
+            ref_al: "T".to_string(),
+            alt_al: "C".to_string(),
+            info:   None,
+            vcf_original: None,
+        };
+
+        // manual verification:
+        // mrna_pos(112) = 112-100+1 = 13
+        // cds_mrna_start = 110-100+1 = 11
+        // cds_pos = 13-11+1 = 3  (3rd base of CDS)
+        // codon_idx=0, frame=2
+        // codon_start(0-based) = (11-1) + 0*3 = 10
+        // ref_codon = mrna[10..13] = T,T,T = TTT = Phe
+        // alt_codon[2]=C → TTC = Phe  → synonymous
+        let mrna_pos = genomic_to_mrna_plus(112, &tx.exons).unwrap();
+        let cds_mrna = genomic_to_mrna_plus(tx.cds_start, &tx.exons).unwrap();
+        assert_eq!(mrna_pos, 13);
+        assert_eq!(cds_mrna, 11);
+        let cds_pos   = mrna_pos - cds_mrna + 1;
+        let codon_idx = (cds_pos - 1) / 3;
+        let frame     = (cds_pos - 1) % 3;
+        assert_eq!(cds_pos,   3);
+        assert_eq!(codon_idx, 0);
+        assert_eq!(frame,     2);
+
+        let codon_start = (cds_mrna as usize - 1) + codon_idx as usize * 3;
+        let ref_codon = [db.0[codon_start], db.0[codon_start+1], db.0[codon_start+2]];
+        let mut alt_codon = ref_codon;
+        alt_codon[frame as usize] = b'C';
+        assert_eq!(translate(&ref_codon, false), b'F'); // Phe
+        assert_eq!(translate(&alt_codon, false), b'F'); // Phe → synonymous ✓
+    }
+}

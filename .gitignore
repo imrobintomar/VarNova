@@ -21,3 +21,30 @@ results/
 # Databases
 humandb/
 vep_cache/
+# Rust
+target/
+Cargo.lock
+
+# Annotation databases
+clinvar/
+genomAD_v4.1.1/
+vnidx_cache/
+
+# Benchmark outputs
+results/
+benchmark/results/
+benchmark/accuracy/*.csv
+
+# Variant files
+*.vcf
+*.vcf.gz
+*.bgz
+*.tbi
+*.tsv
+
+# Logs
+*.log
+
+# Temporary files
+*.tmp
+*.cache
