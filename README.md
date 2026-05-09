@@ -25,7 +25,7 @@
 
 ## Features
 
-<<<<<<< HEAD
+
 - **Gene annotation** - functional consequence calling against RefSeq, Ensembl, and UCSC KnownGene databases
 - **Filter annotation** - variant lookup against gnomAD, ClinVar, dbSNP, dbNSFP, COSMIC, ExAC, and any ANNOVAR-format database
 - **Full pipeline** - gene + multiple filter databases in a single pass; databases loaded once and reused across all samples
@@ -51,14 +51,14 @@
 ## Benchmark
 
 Benchmarked on:
-<<<<<<< HEAD
+
 - **Machine:** 48-core CPU, 62 GB RAM
 - **Storage:** 7.3 TB HDD 
 - **Input:** 89,052 variants (GATK HaplotypeCaller, exome, hg38)
 - **Gene DB:** hg38 RefSeq (88,665 transcripts)
 - **Filter DBs (full pipeline):** gnomAD 4.1 exome + ClinVar + dbSNP150
 =======
->>>>>>> 1023a7c (Improve VarNova annotation engine and benchmarking pipeline)
+
 
 | Parameter | Value |
 |-----------|-------|
@@ -72,7 +72,7 @@ Benchmarked on:
 
 | Tool | Wall Time | CPU Time | Speed |
 |------|-----------|----------|-------|
-<<<<<<< HEAD
+
 | **VarNova** | **0.3 s** | **33 MB** | **296,840 variants/sec** |
 | VEP  | 1.5 s | 82 MB | 59,368 variants/sec |
 | ANNOVAR  | 7.8 s | 639 MB | 11,416 variants/sec |
@@ -82,11 +82,10 @@ Benchmarked on:
 | ANNOVAR 2020 | 8.0 s | 7.42 s | 11,131 variants/sec |
 | VEP 115.2 | 42.6 s | 985.9 s | 2,090 variants/sec |
 | SnpEff 5.2a | 52.4 s | 82.84 s | 1,699 variants/sec |
->>>>>>> 1023a7c (Improve VarNova annotation engine and benchmarking pipeline)
+
 
 ### Tier 2 — Full Pipeline (gene + gnomAD + ClinVar + dbSNP)
 
-<<<<<<< HEAD
 | Tool | Wall Time | Peak RAM | Speed |
 |------|-----------|----------|-------|
 | **VarNova** | **23.3 s** | **11.4 GB** | **3,821 variants/sec** |
@@ -121,7 +120,7 @@ Full pipeline   vs SnpEff   :  63.4×  faster
 ## Installation
 
 
-<<<<<<< HEAD
+
 =======
 ```bash
 wget https://github.com/yourusername/varnova/releases/latest/download/varnova-linux-x86_64.tar.gz
@@ -129,7 +128,7 @@ tar -xzf varnova-linux-x86_64.tar.gz
 mv varnova ~/.local/bin/
 varnova --version
 ```
->>>>>>> 1023a7c (Improve VarNova annotation engine and benchmarking pipeline)
+
 
 ### Build from source
 
@@ -145,7 +144,7 @@ cp target/release/varnova ~/.local/bin/
 ---
 
 
-<<<<<<< HEAD
+
 =======
 VarNova reads ANNOVAR-format databases directly.
 
@@ -182,7 +181,7 @@ annotate_variation.pl --downdb cosmic84_coding  $DB --buildver hg38
 > **Binary index:** Run `varnova index --all humandb/` once after downloading to build fast binary indexes.
 
 ---
->>>>>>> 1023a7c (Improve VarNova annotation engine and benchmarking pipeline)
+
 
 ## Usage
 
