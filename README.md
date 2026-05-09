@@ -1,6 +1,6 @@
 # VarNova
 
-**VarNova** is a high-performance genomic variant annotation tool written in Rust. It annotates SNVs, insertions, deletions, and block substitutions against gene databases and population/clinical filter databases — delivering results faster than every published annotation tool while producing ANNOVAR-compatible output.
+**VarNova** is a high-performance genomic variant annotation tool written in Rust. It annotates SNVs, insertions, deletions, and block substitutions against gene databases and population/clinical filter databases-delivering results faster than every published annotation tool while producing ANNOVAR-compatible output.
 
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange?logo=rust)](https://www.rust-lang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -34,7 +34,6 @@
 - **Parallel annotation** - filter databases queried in parallel per variant via [Rayon](https://github.com/rayon-rs/rayon)
 - **Native VCF input** - reads VCF 4.x directly; no format pre-conversion step required
 - **Single binary** - no runtime dependencies, no Perl/Java/Python required
-=======
 - **ANNOVAR-compatible output** — identical column names and format: `Func.refGene`, `Gene.refGene`, `GeneDetail.refGene`, `ExonicFunc.refGene`, `AAChange.refGene`
 - **Codon-aware classification** — correctly assigns `synonymous SNV`, `nonsynonymous SNV`, `stopgain`, `stoploss`, `startloss` using mRNA sequences; mRNA FASTA auto-detected
 - **HGVS notation** — outputs `NM_001005484:exon1:c.421A>G:p.Thr141Ala` per transcript
@@ -44,8 +43,7 @@
 - **Smart index selection** — auto-selects HashMap (O(1)) or binary mmap index based on database size
 - **Native VCF input** — no format pre-conversion required
 - **Single binary** — no Perl, Java, or Python runtime needed
-
-
+- 
 ---
 
 ## Benchmark
@@ -57,7 +55,7 @@ Benchmarked on:
 - **Input:** 89,052 variants (GATK HaplotypeCaller, exome, hg38)
 - **Gene DB:** hg38 RefSeq (88,665 transcripts)
 - **Filter DBs (full pipeline):** gnomAD 4.1 exome + ClinVar + dbSNP150
-=======
+
 
 
 | Parameter | Value |
@@ -77,7 +75,6 @@ Benchmarked on:
 | VEP  | 1.5 s | 82 MB | 59,368 variants/sec |
 | ANNOVAR  | 7.8 s | 639 MB | 11,416 variants/sec |
 | SnpEff  | 52.4 s | 4,002 MB | 1,699 variants/sec |
-=======
 | **VarNova** | **0.9 s** | **0.52 s** | **98,946 variants/sec** |
 | ANNOVAR 2020 | 8.0 s | 7.42 s | 11,131 variants/sec |
 | VEP 115.2 | 42.6 s | 985.9 s | 2,090 variants/sec |
@@ -91,7 +88,6 @@ Benchmarked on:
 | **VarNova** | **23.3 s** | **11.4 GB** | **3,821 variants/sec** |
 | ANNOVAR  | 195.1 s | 639 MB | 456 variants/sec |
 
-=======
 | Tool | Wall Time | CPU Time | Speed | vs VarNova |
 |------|-----------|----------|-------|-----------|
 | **VarNova** | **29.0 s** | **507.7 s** | **3,070 variants/sec** | — |
@@ -102,7 +98,6 @@ Benchmarked on:
 > VarNova processes ALL transcripts per gene and produces ANNOVAR-identical output columns.  
 > VEP ran with dbNSFP 4.7a + gnomAD + ClinVar plugins across 48 forks.  
 > SnpEff ran with SnpSift for multi-database annotation.
->>>>>>> 1023a7c (Improve VarNova annotation engine and benchmarking pipeline)
 
 ### Speedup Summary
 
@@ -114,22 +109,6 @@ Full pipeline   vs ANNOVAR  :   6.4×  faster
 Full pipeline   vs VEP      :   2.3×  faster
 Full pipeline   vs SnpEff   :  63.4×  faster
 ```
-
----
-
-## Installation
-
-
-
-=======
-```bash
-wget https://github.com/yourusername/varnova/releases/latest/download/varnova-linux-x86_64.tar.gz
-tar -xzf varnova-linux-x86_64.tar.gz
-mv varnova ~/.local/bin/
-varnova --version
-```
-
-
 ### Build from source
 
 **Requirements:** Rust ≥ 1.75 ([install via rustup](https://rustup.rs/))
@@ -145,7 +124,7 @@ cp target/release/varnova ~/.local/bin/
 
 
 
-=======
+
 VarNova reads ANNOVAR-format databases directly.
 
 ```bash
@@ -175,12 +154,6 @@ annotate_variation.pl --downdb intervar_20180118 $DB --buildver hg38
 # Somatic mutations
 annotate_variation.pl --downdb cosmic84_coding  $DB --buildver hg38
 ```
-
-> **mRNA auto-detection:** VarNova automatically finds `hg38_refGeneMrna.fa` alongside `hg38_refGene.txt`. No `--mrna-fa` flag needed.
-
-> **Binary index:** Run `varnova index --all humandb/` once after downloading to build fast binary indexes.
-
----
 
 
 ## Usage
@@ -308,7 +281,7 @@ varnova table \
   --out-dir results/ --threads 48
 ```
 
-### Rare disease trio (batch — DBs loaded once for all 3 samples)
+### Rare disease trio
 
 ```bash
 varnova table \
@@ -318,7 +291,7 @@ varnova table \
   --out-dir trio_results/ -v
 ```
 
-### Select specific database columns
+### Select specific database 
 
 ```bash
 varnova table \
@@ -353,7 +326,7 @@ tail -f varnova.log
 
 ---
 
-<<<<<<< HEAD
+
 
 **Key design decisions:**
 
@@ -362,7 +335,7 @@ tail -f varnova.log
 - **`memmap2`** memory-maps database files; the OS page cache handles what fits in RAM
 - **`rayon`** queries all filter databases in parallel per variant
 - **Single-pass multi-sample** annotation loads databases once and streams through all input VCFs
-=======
+- 
 ## Architecture
 
 ```
@@ -388,7 +361,7 @@ varnova/
 | Multi-DB per variant | `rayon` `par_iter_mut` | All in-RAM DBs queried in parallel |
 | Multi-sample batch | Single DB load pass | N× speedup for cohort annotation |
 | Block cache | Per-DB last-bin cache | Reduces disk seeks for large DBs |
->>>>>>> 1023a7c (Improve VarNova annotation engine and benchmarking pipeline)
+
 
 ---
 
@@ -405,19 +378,18 @@ cargo build --release
 
 If you use VarNova in your research, please cite:
 
-<<<<<<< HEAD
+
 > VarNova: a high-performance Rust-based genomic variant annotator
-=======
+
 > VarNova: a high-performance Rust-based genomic variant annotator with ANNOVAR-compatible
 > output and codon-aware consequence classification.
-> *(manuscript in preparation)*
+
 
 ---
 
 ## License
 
 MIT License — see [LICENSE](LICENSE) for details.
->>>>>>> 1023a7c (Improve VarNova annotation engine and benchmarking pipeline)
 
 ---
 
