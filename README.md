@@ -44,7 +44,7 @@
 - **Smart index selection** — auto-selects HashMap (O(1)) or binary mmap index based on database size
 - **Native VCF input** — no format pre-conversion required
 - **Single binary** — no Perl, Java, or Python runtime needed
->>>>>>> 1023a7c (Improve VarNova annotation engine and benchmarking pipeline)
+
 
 ---
 
