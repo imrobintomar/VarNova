@@ -1,8 +1,8 @@
-use varnova_core::codon::translate;
+use varnova_core::codon::{translate, translate_seq, rev_comp};
 use varnova_core::types::{FuncClass, Strand, Transcript, Variant};
 use varnova_io::mrna::MrnaDb;
 
-/// Full codon-aware annotation for a coding SNV.
+/// Full codon-aware annotation for a coding variant (SNV or indel).
 pub struct ExonicAnnotation {
     pub func:    FuncClass,
     /// HGVS-like detail: NM_007294:c.5266A>G:p.Lys1756Arg
@@ -169,6 +169,115 @@ fn aa3(aa: u8) -> &'static str {
         b'T' => "Thr", b'W' => "Trp", b'Y' => "Tyr", b'V' => "Val",
         b'*' => "Ter", _   => "???",
     }
+}
+
+// ── Coding indel HGVS ─────────────────────────────────────────────────────────
+
+/// Classify a coding insertion or deletion with full HGVS notation.
+/// Returns None if the transcript is not in the mRNA DB.
+pub fn classify_coding_indel(
+    variant: &Variant,
+    tx:      &Transcript,
+    mrna_db: &MrnaDb,
+    exon_no: u32,
+) -> Option<ExonicAnnotation> {
+    let mrna = mrna_db.get(&tx.name)?;
+    let tx_id = tx.name.split('#').next().unwrap_or(&tx.name);
+    let mito  = tx.chrom == "M" || tx.chrom == "MT";
+
+    let (mrna_pos, cds_mrna_start) = calc_positions(variant.start, tx)?;
+    if mrna_pos < cds_mrna_start { return None; }
+    let cds_pos = mrna_pos - cds_mrna_start + 1; // 1-based CDS position
+
+    if variant.is_insertion() {
+        // insertion: ref="-", alt=bases
+        let ins = variant.alt_al.as_bytes();
+        let ins_len = ins.len() as u32;
+
+        // check for duplication (HGVS: c.5266dup vs c.5266_5267ins)
+        let prev_start = (cds_mrna_start as usize - 1) + (cds_pos as usize) - ins.len();
+        let is_dup = if prev_start + ins.len() <= mrna.len() {
+            &mrna[prev_start..prev_start + ins.len()] == ins
+        } else { false };
+
+        let cdna = if is_dup && ins_len == 1 {
+            format!("c.{}dup{}", cds_pos - 1, ins[0] as char)
+        } else if is_dup {
+            format!("c.{}_{}dup", cds_pos - ins_len, cds_pos - 1)
+        } else {
+            format!("c.{}_{}ins{}", cds_pos - 1, cds_pos,
+                    std::str::from_utf8(ins).unwrap_or("N"))
+        };
+
+        let func = if ins_len % 3 == 0 {
+            FuncClass::NonsynonymousSNV  // in-frame
+        } else {
+            FuncClass::FrameshiftInsertion
+        };
+
+        // protein-level annotation
+        let aa_pos = (cds_pos - 1) / 3 + 1;
+        let prot = if func == FuncClass::FrameshiftInsertion {
+            let codon_start = (cds_mrna_start as usize - 1) + ((cds_pos as usize - 1) / 3) * 3;
+            if codon_start + 2 < mrna.len() {
+                let wt_codon = [mrna[codon_start], mrna[codon_start+1], mrna[codon_start+2]];
+                let wt_aa = translate(&wt_codon, mito);
+                format!("p.{}{}fs", aa3(wt_aa), aa_pos)
+            } else { "p.?".into() }
+        } else { "p.?".into() };
+
+        return Some(ExonicAnnotation {
+            func,
+            detail: format!("{tx_id}:{cdna}:{prot}"),
+        });
+    }
+
+    if variant.is_deletion() {
+        let del_len = variant.end - variant.start + 1;
+        let cdna = if del_len == 1 {
+            format!("c.{}del", cds_pos)
+        } else {
+            let (mrna_end, _) = calc_positions(variant.end, tx)?;
+            let cds_end = mrna_end - cds_mrna_start + 1;
+            format!("c.{}_{}del", cds_pos, cds_end)
+        };
+
+        let func = if del_len % 3 == 0 {
+            FuncClass::NonsynonymousSNV  // in-frame
+        } else {
+            FuncClass::FrameshiftDeletion
+        };
+
+        let aa_pos = (cds_pos - 1) / 3 + 1;
+        let prot = if func == FuncClass::FrameshiftDeletion {
+            let codon_start = (cds_mrna_start as usize - 1) + ((cds_pos as usize - 1) / 3) * 3;
+            if codon_start + 2 < mrna.len() {
+                let wt_codon = [mrna[codon_start], mrna[codon_start+1], mrna[codon_start+2]];
+                let wt_aa = translate(&wt_codon, mito);
+                format!("p.{}{}fs", aa3(wt_aa), aa_pos)
+            } else { "p.?".into() }
+        } else {
+            // in-frame deletion: p.Lys41del or p.Lys41_Arg43del
+            let aa_end = (cds_pos + del_len - 2) / 3 + 1;
+            let codon_s = (cds_mrna_start as usize - 1) + ((cds_pos as usize - 1) / 3) * 3;
+            let wt_aa_s = if codon_s + 2 < mrna.len() {
+                let c = [mrna[codon_s], mrna[codon_s+1], mrna[codon_s+2]];
+                aa3(translate(&c, mito)).to_string()
+            } else { "?".into() };
+            if aa_end == aa_pos {
+                format!("p.{}{}del", wt_aa_s, aa_pos)
+            } else {
+                format!("p.{}{}_{}{}del", wt_aa_s, aa_pos, wt_aa_s, aa_end)
+            }
+        };
+
+        return Some(ExonicAnnotation {
+            func,
+            detail: format!("{tx_id}:{cdna}:{prot}"),
+        });
+    }
+
+    None
 }
 
 // ── tests ─────────────────────────────────────────────────────────────────────

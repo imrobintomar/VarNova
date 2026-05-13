@@ -1,10 +1,10 @@
 use varnova_core::types::{Annotation, FuncClass, Strand, Transcript, Variant};
 use varnova_core::GenomeIndex;
 use varnova_io::mrna::MrnaDb;
-use crate::exonic::classify_coding_snv;
+use crate::exonic::{classify_coding_snv, classify_coding_indel};
 
-const SPLICING_THRESHOLD: u32 = 2;
-const UPSTREAM_THRESHOLD: u32 = 1_000;
+pub const SPLICING_THRESHOLD_DEFAULT: u32 = 2;
+const UPSTREAM_THRESHOLD:   u32 = 1_000;
 const DOWNSTREAM_THRESHOLD: u32 = 300;
 
 // ── Per-transcript annotation result ─────────────────────────────────────────
@@ -18,12 +18,37 @@ struct TxAnno {
 
 // ── Public entry point ────────────────────────────────────────────────────────
 
+/// Transcript priority for canonical selection (lower = higher priority).
+/// NM_ (RefSeq curated) > XM_ (predicted coding) > NR_ > XR_
+fn tx_priority(name: &str) -> u8 {
+    let base = name.split('#').next().unwrap_or(name);
+    if base.starts_with("NM_")      { 0 }
+    else if base.starts_with("XM_") { 1 }
+    else if base.starts_with("NR_") { 2 }
+    else                            { 3 }
+}
+
 pub fn annotate_gene(
-    variant: &Variant,
-    index:   &GenomeIndex,
-    mrna_db: Option<&MrnaDb>,
+    variant:           &Variant,
+    index:             &GenomeIndex,
+    mrna_db:           Option<&MrnaDb>,
 ) -> Annotation {
-    let transcripts = index.query(&variant.chrom, variant.start, variant.end);
+    annotate_gene_thresh(variant, index, mrna_db, SPLICING_THRESHOLD_DEFAULT)
+}
+
+pub fn annotate_gene_thresh(
+    variant:           &Variant,
+    index:             &GenomeIndex,
+    mrna_db:           Option<&MrnaDb>,
+    splicing_threshold: u32,
+) -> Annotation {
+    let mut transcripts = index.query(&variant.chrom, variant.start, variant.end);
+
+    // Sort: NM_ first, then by CDS length descending (MANE Select proxy)
+    transcripts.sort_by(|a, b| {
+        tx_priority(&a.name).cmp(&tx_priority(&b.name))
+            .then_with(|| b.cds_len.cmp(&a.cds_len))
+    });
 
     if transcripts.is_empty() {
         return intergenic(variant);
@@ -50,7 +75,7 @@ pub fn annotate_gene(
             false
         };
 
-        if let Some(anno) = classify_tx(variant, tx, if use_mrna { mrna_db } else { None }) {
+        if let Some(anno) = classify_tx(variant, tx, if use_mrna { mrna_db } else { None }, splicing_threshold) {
             gene_set.insert(tx.gene.clone());
             if first_tx.is_empty() { first_tx = tx.name.split('#').next().unwrap_or("").to_string(); }
 
@@ -95,9 +120,10 @@ pub fn annotate_gene(
 // ── Per-transcript classifier ─────────────────────────────────────────────────
 
 fn classify_tx(
-    variant: &Variant,
-    tx:      &Transcript,
-    mrna_db: Option<&MrnaDb>,
+    variant:            &Variant,
+    tx:                 &Transcript,
+    mrna_db:            Option<&MrnaDb>,
+    splicing_threshold: u32,
 ) -> Option<TxAnno> {
     let v_start = variant.start;
     let v_end   = variant.end;
@@ -144,10 +170,10 @@ fn classify_tx(
         };
 
         // splicing check
-        let near_start = v_start <= ex_start + SPLICING_THRESHOLD
-            && v_end >= ex_start.saturating_sub(SPLICING_THRESHOLD);
-        let near_end = v_start <= ex_end + SPLICING_THRESHOLD
-            && v_end >= ex_end.saturating_sub(SPLICING_THRESHOLD);
+        let near_start = v_start <= ex_start + splicing_threshold
+            && v_end >= ex_start.saturating_sub(splicing_threshold);
+        let near_end = v_start <= ex_end + splicing_threshold
+            && v_end >= ex_end.saturating_sub(splicing_threshold);
 
         if (near_start || near_end) && !(v_start >= ex_start && v_end <= ex_end) {
             splicing = true;
@@ -224,29 +250,35 @@ fn classify_coding_tx(
     mrna_db: Option<&MrnaDb>,
 ) -> TxAnno {
 
-    // Indels
-    if variant.is_insertion() {
-        let ins_len = variant.alt_al.len() as u32;
-        let func = if ins_len % 3 == 0 {
-            FuncClass::NonsynonymousSNV  // in-frame insertion
+    // Indels — try full HGVS from mRNA first
+    if variant.is_insertion() || variant.is_deletion() {
+        if let Some(db) = mrna_db {
+            if let Some(exonic) = classify_coding_indel(variant, tx, db, exon_no) {
+                let hgvs = exonic.detail.splitn(2, ':')
+                    .nth(1).unwrap_or("").replace(';', ":");
+                let exonic_func = exonic.func.as_exonic_str().to_string();
+                return TxAnno {
+                    func:        exonic.func,
+                    gene_detail: String::new(),
+                    exonic_func,
+                    aa_change:   format!("{gene}:{tx_id}:exon{exon_no}:{hgvs}"),
+                };
+            }
+        }
+        // fallback without mRNA
+        let (func, exonic_func) = if variant.is_insertion() {
+            let ins_len = variant.alt_al.len() as u32;
+            let f = if ins_len % 3 == 0 { FuncClass::NonsynonymousSNV } else { FuncClass::FrameshiftInsertion };
+            let ef = f.as_exonic_str().to_string();
+            (f, ef)
         } else {
-            FuncClass::FrameshiftInsertion
+            let del_len = variant.end - variant.start + 1;
+            let f = if del_len % 3 == 0 { FuncClass::NonsynonymousSNV } else { FuncClass::FrameshiftDeletion };
+            let ef = f.as_exonic_str().to_string();
+            (f, ef)
         };
-        let exonic_func = func.as_exonic_str().to_string();
         return TxAnno { func, gene_detail: String::new(), exonic_func,
-            aa_change: format!("{gene}:{tx_id}:exon{exon_no}:.:.")  };
-    }
-
-    if variant.is_deletion() {
-        let del_len = variant.end - variant.start + 1;
-        let func = if del_len % 3 == 0 {
-            FuncClass::NonsynonymousSNV  // in-frame deletion
-        } else {
-            FuncClass::FrameshiftDeletion
-        };
-        let exonic_func = func.as_exonic_str().to_string();
-        return TxAnno { func, gene_detail: String::new(), exonic_func,
-            aa_change: format!("{gene}:{tx_id}:exon{exon_no}:.:.")  };
+            aa_change: format!("{gene}:{tx_id}:exon{exon_no}:.:.") };
     }
 
     if variant.ref_al.len() != 1 || variant.alt_al.len() != 1 {

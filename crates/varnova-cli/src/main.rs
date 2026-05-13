@@ -5,7 +5,8 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use rayon::prelude::*;
 
-use varnova_anno::{annotate_filter, annotate_gene};
+use varnova_anno::{annotate_filter, annotate_gene, gene::annotate_gene_thresh,
+                  PhenotypeDb, gene_disease_columns, phenotype::phenotype_score};
 use varnova_io::{build_from_annovar_idx, build_from_txt, load_refgene, DbLookup, MrnaDb, VcfReader};
 use varnova_io::db_versions::check_db_versions;
 
@@ -151,6 +152,9 @@ enum Commands {
     /// Convert .txt DB to self-contained .vnidx (embeds data — .txt not needed at runtime)
     Convert(ConvertArgs),
 
+    /// Download annotation databases directly — no ANNOVAR installation required
+    Download(DownloadArgs),
+
     /// Show worked examples for all subcommands
     Examples,
 }
@@ -203,7 +207,7 @@ EXAMPLES:
   varnova gene -i patient.vcf -d humandb/hg38_refGene.txt | grep stopgain",
 )]
 struct GeneArgs {
-    /// Input VCF file (multi-sample VCF supported; only ALT allele is used)
+    /// Input VCF file (use '-' for stdin). Use '-' to read from stdin (pipe support)
     #[arg(short = 'i', long, value_name = "VCF")]
     input: PathBuf,
 
@@ -230,6 +234,10 @@ struct GeneArgs {
     /// Use this for pure speed benchmarking.
     #[arg(long = "no-mrna")]
     no_mrna: bool,
+
+    /// Distance from exon boundary to call splicing variant (default: 2 bp)
+    #[arg(long = "splicing-threshold", value_name = "BP", default_value = "2")]
+    splicing_threshold: u32,
 }
 
 // ── Filter subcommand ─────────────────────────────────────────────────────────
@@ -275,7 +283,7 @@ EXAMPLES:
     | awk -F'\\t' '$7==\"YES\"'",
 )]
 struct FilterArgs {
-    /// Input VCF file
+    /// Input VCF file (use '-' for stdin)
     #[arg(short = 'i', long, value_name = "VCF")]
     input: PathBuf,
 
@@ -351,7 +359,7 @@ EXAMPLES:
 struct TableArgs {
     /// One or more input VCF files — DBs are loaded ONCE and reused for all
     ///
-    /// Example: -i s1.vcf -i s2.vcf   or   -i *.vcf
+    /// Example: -i s1.vcf -i s2.vcf   or   -i *.vcf   or   -i - (stdin)
     #[arg(short = 'i', long = "input", value_name = "VCF", num_args = 1..)]
     inputs: Vec<PathBuf>,
 
@@ -366,6 +374,16 @@ struct TableArgs {
     /// Disable mRNA auto-detection (skip codon-aware classification)
     #[arg(long = "no-mrna")]
     no_mrna: bool,
+
+    /// Distance from exon boundary to call splicing variant (default: 2 bp, same as ANNOVAR)
+    #[arg(long = "splicing-threshold", value_name = "BP", default_value = "2")]
+    splicing_threshold: u32,
+
+    /// Patient phenotype — adds PHENO_SCORE and PHENO_RANK columns.
+    /// Free text symptoms or HPO IDs (comma-separated).
+    /// Example: --phenotype "intellectual disability, seizures, hypotonia"
+    #[arg(long = "phenotype", value_name = "TERMS")]
+    phenotype: Option<String>,
 
     /// Filter DB file(s) — comma-separated list or repeated flag.
     /// Bare filenames are resolved relative to the --gene-db directory.
@@ -432,9 +450,10 @@ fn main() -> Result<()> {
         Commands::Gene(args)   => run_gene(args),
         Commands::Filter(args) => run_filter(args),
         Commands::Table(args)  => run_table(args),
-        Commands::Index(args)   => run_index(args),
-        Commands::Convert(args) => run_convert(args),
-        Commands::Examples      => { run_examples(); Ok(()) }
+        Commands::Index(args)    => run_index(args),
+        Commands::Convert(args)  => run_convert(args),
+        Commands::Download(args) => run_download(args),
+        Commands::Examples       => { run_examples(); Ok(()) }
     }
 }
 
@@ -486,7 +505,7 @@ fn run_gene(args: GeneArgs) -> Result<()> {
     let mut count = 0usize;
 
     while let Some(variant) = vcf.next_variant()? {
-        let anno = annotate_gene(&variant, &index, mrna_db.as_ref());
+        let anno = annotate_gene_thresh(&variant, &index, mrna_db.as_ref(), args.splicing_threshold);
         writeln!(
             writer,
             "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
@@ -526,7 +545,7 @@ fn run_filter(args: FilterArgs) -> Result<()> {
     let mut count = 0usize;
 
     while let Some(variant) = vcf.next_variant()? {
-        let result = annotate_filter(&variant, &mut db, &[0]);
+        let result = annotate_filter(&variant, &db, &[0]);
         let score = result.values.first().map(String::as_str).unwrap_or(".");
         writeln!(
             writer,
@@ -562,6 +581,31 @@ fn run_table(args: TableArgs) -> Result<()> {
 
     let n_samples = args.inputs.len();
 
+    // ── PARSE PATIENT PHENOTYPE TERMS ────────────────────────────────────────
+    let patient_terms: Vec<String> = args.phenotype
+        .as_deref()
+        .map(|s| s.split(',').map(|t| t.trim().to_lowercase()).collect())
+        .unwrap_or_default();
+    let has_phenotype = !patient_terms.is_empty();
+    if has_phenotype {
+        log::info!("patient phenotype: {} terms — PHENO_SCORE + PHENO_RANK columns enabled",
+                   patient_terms.len());
+    }
+
+    // ── LOAD PHENOTYPE DB (auto-detected, silent if not found) ────────────────
+    let phenotype_db = PhenotypeDb::find_db_dir()
+        .and_then(|dir| {
+            match PhenotypeDb::load(&dir) {
+                Ok(db) => {
+                    log::info!("phenotype DB: {} genes (GenCC + ClinGen + HPO)", db.len());
+                    Some(db)
+                }
+                Err(e) => { log::debug!("phenotype DB not loaded: {e}"); None }
+            }
+        });
+    if phenotype_db.is_none() {
+        log::info!("phenotype DB: not found (run 'bash scripts/download_phenotype_dbs.sh' to enable)");
+    }
 
     // ── LOAD GENE DB ONCE ────────────────────────────────────────────────────
     log::info!("loading gene DB: {}", args.gene_db.display());
@@ -606,7 +650,7 @@ fn run_table(args: TableArgs) -> Result<()> {
 
     let cache_dir = args.cache_dir.as_deref();
 
-    let mut dbs: Vec<DbLookup> = filter_paths
+    let dbs: Vec<DbLookup> = filter_paths
         .iter()
         .map(|p| {
             log::info!("  indexing: {}", p.file_name().unwrap_or_default().to_string_lossy());
@@ -668,8 +712,16 @@ fn run_table(args: TableArgs) -> Result<()> {
 
     // ── build base header ─────────────────────────────────────────────────────
     let db_headers = all_col_labels.join("\t");
+    let pheno_header = if phenotype_db.is_some() {
+        if has_phenotype {
+            "\tGenCC_Classification\tClinGen_Validity\tOMIM_Inheritance\tOMIM_Gene_MIM\tHPO_Disease_Count\tDisease_Names\tPanelApp_Panels\tPHENO_SCORE"
+        } else {
+            "\tGenCC_Classification\tClinGen_Validity\tOMIM_Inheritance\tOMIM_Gene_MIM\tHPO_Disease_Count\tDisease_Names\tPanelApp_Panels"
+        }
+    } else { "" };
+
     let base_header = format!(
-        "Chr\tStart\tEnd\tRef\tAlt\tFunc.refGene\tGene.refGene\tGeneDetail.refGene\tExonicFunc.refGene\tAAChange.refGene\t{db_headers}"
+        "Chr\tStart\tEnd\tRef\tAlt\tFunc.refGene\tGene.refGene\tGeneDetail.refGene\tExonicFunc.refGene\tAAChange.refGene\t{db_headers}{pheno_header}"
     );
     // passthrough header resolved per-VCF file (sample names differ); built in loop below
     let passthrough = args.passthrough;
@@ -680,7 +732,8 @@ fn run_table(args: TableArgs) -> Result<()> {
             .with_context(|| format!("cannot create output dir: {}", d.display()))?;
     }
 
-    // ── ANNOTATE EACH SAMPLE (DBs already in memory / OS page cache) ─────────
+    // ── ANNOTATE EACH SAMPLE ─────────────────────────────────────────────────
+    // DBs use RwLock cache — per-variant DB queries run in parallel via par_iter
     for (idx, vcf_path) in args.inputs.iter().enumerate() {
         let sample = vcf_path
             .file_stem()
@@ -717,14 +770,14 @@ fn run_table(args: TableArgs) -> Result<()> {
         let mut count = 0usize;
 
         while let Some(variant) = vcf.next_variant()? {
-            let anno = annotate_gene(&variant, &index, mrna_db.as_ref());
+            let anno = annotate_gene_thresh(&variant, &index, mrna_db.as_ref(), args.splicing_threshold);
 
             // parallel when all DBs are in RAM (HashMap) — no disk contention
             // sequential when any DB reads from disk — block cache reduces seeks
             let all_in_memory = dbs.iter().all(|db| db.is_in_memory());
 
             let db_values: Vec<String> = if all_in_memory {
-                dbs.par_iter_mut()
+                dbs.par_iter()
                     .zip(col_specs.par_iter())
                     .flat_map(|(db, specs)| {
                         let idxs: Vec<usize> = specs.iter().map(|&(_, i)| i).collect();
@@ -732,7 +785,7 @@ fn run_table(args: TableArgs) -> Result<()> {
                     })
                     .collect()
             } else {
-                dbs.iter_mut()
+                dbs.iter()
                     .zip(col_specs.iter())
                     .flat_map(|(db, specs)| {
                         let idxs: Vec<usize> = specs.iter().map(|&(_, i)| i).collect();
@@ -748,26 +801,38 @@ fn run_table(args: TableArgs) -> Result<()> {
                 ""
             };
 
+            // phenotype columns — appended automatically when DB is loaded
+            let pheno_cols = if let Some(ref pdb) = phenotype_db {
+                let c = gene_disease_columns(Some(pdb), &anno.gene);
+                if has_phenotype {
+                    let score = phenotype_score(pdb, &anno.gene, &patient_terms);
+                    format!("\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3}",
+                            c[0],c[1],c[2],c[3],c[4],c[5],c[6], score)
+                } else {
+                    format!("\t{}\t{}\t{}\t{}\t{}\t{}\t{}", c[0],c[1],c[2],c[3],c[4],c[5],c[6])
+                }
+            } else { String::new() };
+
             if passthrough && !passthrough_str.is_empty() {
                 writeln!(
                     writer,
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}{}\t{}",
                     anno.variant.chrom, anno.variant.start, anno.variant.end,
                     anno.variant.ref_al, anno.variant.alt_al,
                     anno.func_str, anno.gene, anno.gene_detail,
                     anno.exonic_func, anno.aa_change_full,
-                    db_values.join("\t"),
+                    db_values.join("\t"), pheno_cols,
                     passthrough_str,
                 )?;
             } else {
                 writeln!(
                     writer,
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}{}",
                     anno.variant.chrom, anno.variant.start, anno.variant.end,
                     anno.variant.ref_al, anno.variant.alt_al,
                     anno.func_str, anno.gene, anno.gene_detail,
                     anno.exonic_func, anno.aa_change_full,
-                    db_values.join("\t"),
+                    db_values.join("\t"), pheno_cols,
                 )?;
             }
 
@@ -968,6 +1033,211 @@ fn run_convert(args: ConvertArgs) -> Result<()> {
     println!("\nNow run with: varnova table --cache-dir {} ...",
              args.out_dir.as_deref().unwrap_or(std::path::Path::new(".")).display());
     Ok(())
+}
+
+// ── Download subcommand ───────────────────────────────────────────────────────
+
+#[derive(Parser)]
+#[command(
+    about = "Download annotation databases — no ANNOVAR installation required",
+    long_about = "\
+Downloads ANNOVAR-format databases directly from source servers.
+No Perl, no ANNOVAR installation needed.
+
+AVAILABLE DATABASES:
+  Gene:        refGene, ensGene, knownGene
+  Population:  gnomad41_exome, gnomad41_genome
+  Clinical:    clinvar, intervar
+  Variant IDs: avsnp151, avsnp150
+  Functional:  dbnsfp47a, dbscsnv11, revel, mcap
+  Somatic:     cosmic84_coding
+
+EXAMPLES:
+  # Download everything needed for standard germline analysis
+  varnova download --db-dir humandb/ --genome hg38 \\
+    refGene gnomad41_exome clinvar avsnp151
+
+  # Download + convert to binary format in one step
+  varnova download --db-dir humandb/ --genome hg38 \\
+    --convert --vnidx-dir ~/varnova_db/ \\
+    refGene gnomad41_exome clinvar avsnp151
+
+  # List all available databases
+  varnova download --list",
+)]
+struct DownloadArgs {
+    /// Databases to download (space-separated names)
+    #[arg(value_name = "DB", num_args = 0..)]
+    databases: Vec<String>,
+
+    /// Directory to store downloaded databases
+    #[arg(long = "db-dir", value_name = "DIR", default_value = "humandb")]
+    db_dir: std::path::PathBuf,
+
+    /// Genome build (default: hg38)
+    #[arg(long = "genome", value_name = "BUILD", default_value = "hg38")]
+    genome: String,
+
+    /// After download, convert to .vnidx binary format
+    #[arg(long = "convert")]
+    convert: bool,
+
+    /// Directory for .vnidx files when --convert is used
+    #[arg(long = "vnidx-dir", value_name = "DIR")]
+    vnidx_dir: Option<std::path::PathBuf>,
+
+    /// List all available databases and exit
+    #[arg(long = "list")]
+    list: bool,
+}
+
+/// Database registry: name → (description, files_to_download, needs_idx)
+fn db_registry() -> Vec<(&'static str, &'static str, &'static str, bool)> {
+    // (name, description, url_stem, needs_mrna)
+    vec![
+        // Gene databases
+        ("refGene",    "NCBI RefSeq gene definitions",         "refGene",            true),
+        ("ensGene",    "Ensembl gene definitions",             "ensGene",            true),
+        ("knownGene",  "UCSC KnownGene definitions",           "knownGene",          true),
+        // Population frequency
+        ("gnomad41_exome",  "gnomAD v4.1 exome frequencies",   "gnomad41_exome",    false),
+        ("gnomad41_genome", "gnomAD v4.1 genome frequencies",  "gnomad41_genome",   false),
+        ("gnomad40_exome",  "gnomAD v4.0 exome frequencies",   "gnomad40_exome",    false),
+        // Clinical
+        ("clinvar",    "ClinVar clinical significance (latest)","clinvar_20240730",  false),
+        ("intervar",   "InterVar ACMG/AMP classification",      "intervar_20180118", false),
+        // Variant IDs
+        ("avsnp151",   "dbSNP 151 rsIDs (28 GB)",              "avsnp151",          false),
+        ("avsnp150",   "dbSNP 150 rsIDs (13 GB)",              "avsnp150",          false),
+        // Functional scores
+        ("dbnsfp47a",  "dbNSFP v4.7a — 60+ scores (82 GB)",   "dbnsfp47a",         false),
+        ("dbscsnv11",  "dbscSNV splicing scores",              "dbscsnv11",         false),
+        ("revel",      "REVEL missense pathogenicity",         "revel",             false),
+        ("mcap",       "M-CAP missense pathogenicity",         "mcap",              false),
+        // Somatic
+        ("cosmic84_coding",  "COSMIC v84 coding mutations",    "cosmic84_coding",   false),
+        ("cosmic100", "COSMIC v100 genome mutations (5 GB)", "Cosmic_GenomeScreensMutant_v100", false),
+    ]
+}
+
+fn run_download(args: DownloadArgs) -> Result<()> {
+    if args.list {
+        println!("\nAvailable databases for varnova download:\n");
+        println!("{:<20} {}", "Name", "Description");
+        println!("{}", "-".repeat(65));
+        for (name, desc, _, _) in db_registry() {
+            println!("{:<20} {}", name, desc);
+        }
+        println!("\nUsage: varnova download --db-dir humandb/ refGene gnomad41_exome clinvar\n");
+        return Ok(());
+    }
+
+    if args.databases.is_empty() {
+        println!("No databases specified. Use --list to see available databases.");
+        println!("Example: varnova download --db-dir humandb/ refGene gnomad41_exome clinvar");
+        return Ok(());
+    }
+
+    std::fs::create_dir_all(&args.db_dir)?;
+    let base = "http://www.openbioinformatics.org/annovar/download";
+    let genome = &args.genome;
+
+    let registry: std::collections::HashMap<&str, (&str, &str, bool)> = db_registry()
+        .into_iter()
+        .map(|(n, d, s, m)| (n, (d, s, m)))
+        .collect();
+
+    for db_name in &args.databases {
+        let (desc, stem, has_mrna) = match registry.get(db_name.as_str()) {
+            Some(v) => v,
+            None => {
+                eprintln!("Unknown database: {db_name}. Use --list to see available.");
+                continue;
+            }
+        };
+
+        println!("\nDownloading {} — {}", db_name, desc);
+
+        // Main .txt file
+        let txt_gz  = format!("{genome}_{stem}.txt.gz");
+        let txt_out = args.db_dir.join(format!("{genome}_{stem}.txt"));
+
+        download_file(&format!("{base}/{txt_gz}"), &args.db_dir.join(&txt_gz), &txt_out)?;
+
+        // .idx file
+        let idx_gz  = format!("{genome}_{stem}.txt.idx.gz");
+        let idx_out = args.db_dir.join(format!("{genome}_{stem}.txt.idx"));
+        let _ = download_file(&format!("{base}/{idx_gz}"), &args.db_dir.join(&idx_gz), &idx_out);
+
+        // mRNA FASTA (for gene DBs)
+        if *has_mrna {
+            let fa_gz  = format!("{genome}_{stem}Mrna.fa.gz");
+            let fa_out = args.db_dir.join(format!("{genome}_{stem}Mrna.fa"));
+            let _ = download_file(&format!("{base}/{fa_gz}"), &args.db_dir.join(&fa_gz), &fa_out);
+        }
+
+        // Convert to .vnidx if requested
+        if args.convert && txt_out.exists() {
+            if let Some(ref vdir) = args.vnidx_dir {
+                std::fs::create_dir_all(vdir)?;
+                let idx_src = args.db_dir.join(format!("{genome}_{stem}.txt.idx"));
+                let vnidx   = vdir.join(format!("{genome}_{stem}.txt.vnidx"));
+                if idx_src.exists() && !vnidx.exists() {
+                    print!("  Converting to .vnidx ... ");
+                    let t0 = std::time::Instant::now();
+                    build_from_txt(&txt_out, &idx_src, &vnidx)
+                        .with_context(|| format!("conversion failed for {db_name}"))?;
+                    let mb = vnidx.metadata().map(|m| m.len() as f64/1e9).unwrap_or(0.0);
+                    println!("done ({:.1} GB, {:.0}s)", mb, t0.elapsed().as_secs_f32());
+                }
+            }
+        }
+
+        println!("  {} complete → {}", db_name, args.db_dir.display());
+    }
+
+    println!("\nAll downloads complete. Databases in: {}", args.db_dir.display());
+    if args.convert {
+        println!("Binary .vnidx files in: {}",
+                 args.vnidx_dir.as_deref().unwrap_or(&args.db_dir).display());
+    }
+    Ok(())
+}
+
+fn download_file(url: &str, gz_path: &std::path::Path, out_path: &std::path::Path) -> Result<()> {
+    if out_path.exists() {
+        let mb = out_path.metadata().map(|m| m.len() as f64/1e6).unwrap_or(0.0);
+        println!("  already exists: {} ({:.0} MB) — skipping", out_path.display(), mb);
+        return Ok(());
+    }
+    print!("  downloading {} ... ", url.split('/').last().unwrap_or(""));
+    let _ = std::io::stdout().flush();
+
+    let status = std::process::Command::new("wget")
+        .args(["-q", "--show-progress", "-O", &gz_path.to_string_lossy(), url])
+        .status();
+
+    match status {
+        Ok(s) if s.success() => {
+            // decompress
+            print!("decompressing ... ");
+            let _ = std::io::stdout().flush();
+            let dec = std::process::Command::new("gunzip")
+                .args(["-f", &gz_path.to_string_lossy()])
+                .status();
+            if dec.map(|s| s.success()).unwrap_or(false) {
+                let mb = out_path.metadata().map(|m| m.len() as f64/1e6).unwrap_or(0.0);
+                println!("done ({:.0} MB)", mb);
+            } else {
+                println!("decompression failed");
+            }
+            Ok(())
+        }
+        _ => {
+            println!("skipped (not available)");
+            Ok(())  // non-fatal: some DBs may not exist for all builds
+        }
+    }
 }
 
 // -- Examples -----------------------------------------------------------------

@@ -1,6 +1,0 @@
-tool,total_gold,variants_found,recall_%,gene_accuracy_%,cons_accuracy_%,clinvar_rate_%,gnomad_rate_%
-VarNova_gene,6,4,66.67,100.0,75.0,0.0,0.0
-VarNova_full,6,4,66.67,100.0,75.0,50.0,100.0
-ANNOVAR_gene,6,4,66.67,100.0,50.0,0.0,0.0
-ANNOVAR_full,6,4,66.67,100.0,75.0,50.0,100.0
-SnpEff,6,4,66.67,100.0,75.0,0.0,0.0

@@ -1,23 +1,36 @@
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read};
 use std::fs::File;
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use varnova_core::types::Variant;
 
+/// Box<dyn Read> so we can accept both File and Stdin
+type AnyReader = BufReader<Box<dyn Read + Send>>;
+
 pub struct VcfReader {
-    reader:   BufReader<File>,
+    reader:   AnyReader,
     pub samples: Vec<String>,
     line_buf: String,
-    /// Column names for the passthrough fields (ID QUAL FILTER INFO FORMAT sample…)
     pub passthrough_headers: Vec<String>,
+    /// Buffer for multi-allelic expansion — holds pending ALT alleles
+    pending:  Vec<Variant>,
 }
 
 impl VcfReader {
+    /// Open from a file path. Pass "-" to read from stdin.
     pub fn open(path: &Path) -> Result<Self> {
-        let file = File::open(path)
-            .with_context(|| format!("cannot open VCF: {}", path.display()))?;
-        let mut reader = BufReader::new(file);
+        let boxed: Box<dyn Read + Send> = if path.as_os_str() == "-" {
+            Box::new(io::stdin())
+        } else {
+            Box::new(File::open(path)
+                .with_context(|| format!("cannot open VCF: {}", path.display()))?)
+        };
+        let reader = BufReader::new(boxed);
+        Self::from_reader(reader)
+    }
+
+    fn from_reader(mut reader: AnyReader) -> Result<Self> {
 
         let mut samples = Vec::new();
         let mut passthrough_headers: Vec<String> = Vec::new();
@@ -47,12 +60,16 @@ impl VcfReader {
         }
 
         line_buf.clear();
-        Ok(Self { reader, samples, line_buf, passthrough_headers })
+        Ok(Self { reader, samples, line_buf, passthrough_headers, pending: Vec::new() })
     }
 
-    /// Returns the next variant, or None at EOF.
-    /// Skips comment and empty lines.
+    /// Returns the next variant (one per ALT allele for multi-allelics), or None at EOF.
+    /// Multi-allelic records (e.g. REF=CTT, ALT=C,CT) emit one Variant per ALT.
     pub fn next_variant(&mut self) -> Result<Option<Variant>> {
+        // drain pending multi-allelic expansions first
+        if !self.pending.is_empty() {
+            return Ok(Some(self.pending.remove(0)));
+        }
         loop {
             self.line_buf.clear();
             let n = self.reader.read_line(&mut self.line_buf)?;
@@ -86,30 +103,38 @@ impl VcfReader {
                 None
             };
 
-            // handle multi-allelic: split on comma, emit first alt
-            let alt_al = alt_field
-                .split(',')
-                .next()
-                .unwrap_or(".")
-                .to_uppercase();
+            // expand multi-allelic: CTT→C,CT → two Variant records
+            let alts: Vec<&str> = alt_field.split(',').collect();
 
-            // skip symbolic alleles (<DEL>, <DUP>, etc.)
-            if alt_al.starts_with('<') {
-                continue;
+            let mut first: Option<Variant> = None;
+            for alt in &alts {
+                let alt_uc = alt.to_uppercase();
+                // skip symbolic alleles (<DEL>, <DUP>, .)
+                if alt_uc.starts_with('<') || alt_uc == "." {
+                    continue;
+                }
+                let (start, end, ref_norm, alt_norm) =
+                    normalize_vcf_alleles(pos, &ref_al, &alt_uc);
+                let v = Variant {
+                    chrom:        chrom.clone(),
+                    start,
+                    end,
+                    ref_al:       ref_norm,
+                    alt_al:       alt_norm,
+                    info:         info.clone(),
+                    vcf_original: vcf_original.clone(),
+                };
+                if first.is_none() {
+                    first = Some(v);
+                } else {
+                    self.pending.push(v);
+                }
             }
 
-            let (start, end, ref_norm, alt_norm) =
-                normalize_vcf_alleles(pos, &ref_al, &alt_al);
-
-            return Ok(Some(Variant {
-                chrom,
-                start,
-                end,
-                ref_al: ref_norm,
-                alt_al: alt_norm,
-                info,
-                vcf_original,
-            }));
+            if let Some(v) = first {
+                return Ok(Some(v));
+            }
+            // all alts were symbolic — skip to next line
         }
     }
 }

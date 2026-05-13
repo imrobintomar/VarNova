@@ -16,7 +16,7 @@ pub struct FilterResult {
 /// Pass an empty slice to get all columns: score + all extra.
 pub fn annotate_filter(
     variant:     &Variant,
-    db:          &mut DbLookup,
+    db:          &DbLookup,
     col_indices: &[usize],
 ) -> FilterResult {
     let records = db.lookup(&variant.chrom, variant.start);

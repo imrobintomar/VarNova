@@ -27,26 +27,34 @@ enum IndexBackend {
     FullScan(FxHashMap<String, Vec<(u32, u64)>>),
 }
 
-/// One-entry block cache — reuses the last accessed bin.
-/// For sorted VCF input, consecutive variants often share the same bin,
-/// making this cache hit ~60-80% of the time and eliminating most disk seeks.
+/// One-entry block cache for disk-based backends.
 struct BlockCache {
-    chrom: String,
-    bin:   u32,
+    chrom:   String,
+    bin:     u32,
     records: Vec<DbRecord>,
 }
 
-/// Fast database lookup — auto-selects the best available index:
-///   1. .vnidx v2 in cache_dir (self-contained, ~0 RAM, .txt NOT needed)
-///   2. .vnidx v1 alongside .txt (index-only, less RAM, still reads .txt)
-///   3. .idx → HashMap (high RAM)
-///   4. Full scan (very slow)
+/// Lightweight bin cache for HashMap backends (sorted VCF optimisation).
+/// Stores only the last mmap byte range — avoids repeat HashMap + mmap reads
+/// when consecutive variants fall in the same bin (common for sorted VCF).
+struct BinPtrCache {
+    chrom: String,
+    bin:   u32,
+    start: u64,
+    end:   u64,
+}
+
+/// Fast database lookup — auto-selects the best available index.
+/// Thread-safe: caches use RwLock so DbLookup can be shared across
+/// rayon threads for parallel per-variant DB queries.
 pub struct DbLookup {
-    mmap:    Option<Mmap>,
-    backend: IndexBackend,
+    mmap:      Option<Mmap>,
+    backend:   IndexBackend,
     pub headers: Vec<String>,
-    /// Single-entry block cache — eliminates repeated disk reads for same bin
-    cache:   Option<BlockCache>,
+    /// Block cache for disk-based backends (SelfContained, IndexOnly)
+    cache:     std::sync::RwLock<Option<BlockCache>>,
+    /// Bin-pointer cache for HashMap backends (sorted VCF speedup)
+    bin_cache: std::sync::RwLock<Option<BinPtrCache>>,
 }
 
 impl DbLookup {
@@ -66,7 +74,7 @@ impl DbLookup {
                             mmap: None,
                             backend: IndexBackend::SelfContained(bidx),
                             headers,
-                            cache: None,
+                            cache: std::sync::RwLock::new(None), bin_cache: std::sync::RwLock::new(None),
                         });
                     }
                     Err(e) => log::warn!("cannot use .vnidx cache: {e}, falling back"),
@@ -91,7 +99,7 @@ impl DbLookup {
         if idx_path.exists() && idx_mb < 1000.0 {
             log::info!("  using HashMap for {} ({:.1} MB .idx → fast O(1) lookups)", name, idx_mb);
             let (index, bin_size) = load_idx(&idx_path)?;
-            return Ok(Self { mmap: Some(mmap), backend: IndexBackend::HashMap { index, bin_size }, headers, cache: None });
+            return Ok(Self { mmap: Some(mmap), backend: IndexBackend::HashMap { index, bin_size }, headers, cache: std::sync::RwLock::new(None), bin_cache: std::sync::RwLock::new(None) });
         }
 
         // ── 3. index-only .vnidx alongside .txt (large .idx → binary search) ──
@@ -99,7 +107,7 @@ impl DbLookup {
         if vnidx1.exists() {
             if let Ok(bidx) = BinaryIndex::open(&vnidx1) {
                 let hdrs = if bidx.headers.is_empty() { headers.clone() } else { bidx.headers.clone() };
-                return Ok(Self { mmap: Some(mmap), backend: IndexBackend::IndexOnly(bidx), cache: None, headers: hdrs });
+                return Ok(Self { mmap: Some(mmap), backend: IndexBackend::IndexOnly(bidx), cache: std::sync::RwLock::new(None), bin_cache: std::sync::RwLock::new(None), headers: hdrs });
             }
         }
 
@@ -110,13 +118,13 @@ impl DbLookup {
             log::info!("  TIP: 'varnova convert {}' builds self-contained .vnidx → ~0 RAM",
                        path.display());
             let (index, bin_size) = load_idx(&idx_path)?;
-            return Ok(Self { mmap: Some(mmap), backend: IndexBackend::HashMap { index, bin_size }, headers, cache: None });
+            return Ok(Self { mmap: Some(mmap), backend: IndexBackend::HashMap { index, bin_size }, headers, cache: std::sync::RwLock::new(None), bin_cache: std::sync::RwLock::new(None) });
         }
 
         // ── 4. full scan ──────────────────────────────────────────────────────
         log::warn!("no index for {name} — full scan. Run 'varnova convert {}'", path.display());
         let fi = build_full_index(&mmap);
-        Ok(Self { mmap: Some(mmap), backend: IndexBackend::FullScan(fi), headers, cache: None })
+        Ok(Self { mmap: Some(mmap), backend: IndexBackend::FullScan(fi), headers, cache: std::sync::RwLock::new(None), bin_cache: std::sync::RwLock::new(None) })
     }
 
     /// Open without cache dir (backward compatible).
@@ -124,10 +132,15 @@ impl DbLookup {
         Self::open_with_cache(path, None)
     }
 
-    /// True when all lookups are served from RAM (HashMap) with no disk I/O.
-    /// Used to decide whether parallel or sequential querying is faster.
+    /// True when parallel DB queries are beneficial.
+    /// HashMap: true (all in RAM, parallel reduces wall time).
+    /// SelfContained: true (NVMe handles parallel reads efficiently, each DB has its own RwLock).
+    /// IndexOnly/FullScan: false (HDD random access — sequential + block cache is better).
     pub fn is_in_memory(&self) -> bool {
-        matches!(&self.backend, IndexBackend::HashMap { .. } | IndexBackend::FullScan(_))
+        matches!(&self.backend,
+            IndexBackend::HashMap { .. }
+            | IndexBackend::FullScan(_)
+            | IndexBackend::SelfContained(_))
     }
 
     /// Resolve a column specification string into 0-based column indices into DbRecord.
@@ -177,36 +190,96 @@ impl DbLookup {
         }).collect()
     }
 
-    pub fn lookup(&mut self, chrom: &str, pos: u32) -> Vec<DbRecord> {
+    /// Look up records — takes `&self` (thread-safe via RwLock caches).
+    pub fn lookup(&self, chrom: &str, pos: u32) -> Vec<DbRecord> {
         let chrom_bare = chrom.trim_start_matches("chr");
 
-        // HashMap: served from OS page cache, no disk seeks — skip block cache
-        if self.is_in_memory() {
+        // SelfContained (NVMe binary): direct lookup, no cache needed — NVMe is fast enough
+        if matches!(&self.backend, IndexBackend::SelfContained(_)) {
             return self.lookup_inner(chrom_bare, pos, 0);
         }
 
-        // Block cache for disk-based backends (SelfContained, IndexOnly)
+        // HashMap: use bin-pointer cache for sorted VCF speedup
+        if matches!(&self.backend, IndexBackend::HashMap { .. } | IndexBackend::FullScan(_)) {
+            return self.lookup_hashmap_cached(chrom_bare, pos);
+        }
+
+        // Disk backends: block cache via RwLock (read-first, write on miss)
         let bin_size = self.bin_size_hint();
         if bin_size > 0 {
             let bin = (pos / bin_size) * bin_size;
-            if let Some(ref c) = self.cache {
-                if c.chrom == chrom_bare && c.bin == bin {
-                    return c.records.iter()
-                        .filter(|r| r.start == pos)
-                        .cloned()
-                        .collect();
+
+            // try cache read (shared lock — multiple threads can read simultaneously)
+            {
+                let guard = self.cache.read().unwrap();
+                if let Some(ref c) = *guard {
+                    if c.chrom == chrom_bare && c.bin == bin {
+                        return c.records.iter()
+                            .filter(|r| r.start == pos)
+                            .cloned()
+                            .collect();
+                    }
                 }
-            }
+            } // release read lock
+
+            // cache miss — fetch and store (exclusive write lock)
             let records = self.lookup_inner(chrom_bare, pos, bin);
-            self.cache = Some(BlockCache {
-                chrom:   chrom_bare.to_string(),
-                bin,
-                records: records.clone(),
-            });
+            {
+                let mut guard = self.cache.write().unwrap();
+                *guard = Some(BlockCache {
+                    chrom:   chrom_bare.to_string(),
+                    bin,
+                    records: records.clone(),
+                });
+            }
             return records.into_iter().filter(|r| r.start == pos).collect();
         }
 
         self.lookup_inner(chrom_bare, pos, 0)
+    }
+
+    /// HashMap lookup with bin-pointer cache — key optimisation for sorted VCF.
+    fn lookup_hashmap_cached(&self, chrom_bare: &str, pos: u32) -> Vec<DbRecord> {
+        let bin_size = match &self.backend {
+            IndexBackend::HashMap { bin_size, .. } => *bin_size,
+            _ => return self.lookup_inner(chrom_bare, pos, 0),
+        };
+        let bin = (pos / bin_size) * bin_size;
+
+        // check bin-pointer cache first (read lock, cheap)
+        {
+            let guard = self.bin_cache.read().unwrap();
+            if let Some(ref c) = *guard {
+                if c.chrom == chrom_bare && c.bin == bin {
+                    // cache hit — read same mmap range, scan for exact pos
+                    if let Some(ref mmap) = self.mmap {
+                        let slice = &mmap[c.start as usize .. c.end as usize];
+                        return Self::scan_slice_static(slice, pos);
+                    }
+                }
+            }
+        } // release read lock
+
+        // cache miss — do HashMap lookup, update cache
+        if let IndexBackend::HashMap { ref index, .. } = self.backend {
+            if let Some(r) = index.get(&(chrom_bare.to_string(), bin)) {
+                // update bin-pointer cache (write lock, only on miss)
+                {
+                    let mut guard = self.bin_cache.write().unwrap();
+                    *guard = Some(BinPtrCache {
+                        chrom: chrom_bare.to_string(),
+                        bin,
+                        start: r.start,
+                        end:   r.end,
+                    });
+                }
+                if let Some(ref mmap) = self.mmap {
+                    let slice = &mmap[r.start as usize .. r.end as usize];
+                    return Self::scan_slice_static(slice, pos);
+                }
+            }
+        }
+        vec![]
     }
 
     fn bin_size_hint(&self) -> u32 {
@@ -217,17 +290,20 @@ impl DbLookup {
         }
     }
 
-    // lookup_inner returns ALL records in the bin (not filtered by pos).
-    // The caller (lookup) filters for exact pos match or stores in cache.
+    // lookup_inner: for SelfContained, filter by position BEFORE parsing.
+    // gnomAD bins contain ~333 records on average — parsing all then discarding
+    // 332 is 333× wasted work. Scan raw bytes first, parse only exact matches.
     fn lookup_inner(&self, chrom_bare: &str, pos: u32, bin: u32) -> Vec<DbRecord> {
         match &self.backend {
-            // ── Self-contained v2: reads entire bin block from .vnidx ─────────
+            // ── Self-contained v2: scan raw bytes for exact pos, then parse ────
             IndexBackend::SelfContained(bidx) => {
                 let bin_used = if bin > 0 { bin } else {
                     (pos / bidx.bin_size()) * bidx.bin_size()
                 };
+                // scan_block filters by pos in raw bytes BEFORE any String allocation
                 bidx.lookup_raw_bin(chrom_bare, bin_used)
                     .into_iter()
+                    .filter(|raw| quick_pos_static(raw).map_or(false, |p| p == pos))
                     .filter_map(DbRecord::parse)
                     .collect()
             }

@@ -21,7 +21,7 @@ INPUT_VCF="/media/drprabudh/m3/varnova/testVCF/SRR36790057.vcf"
 DB="/media/drprabudh/m1/annovar/hg38_humandb"
 ANNOVAR_DIR="/media/drprabudh/m1/annovar"
 SNPEFF_JAR="/media/drprabudh/m1/annovar/snpEff/snpEff.jar"
-VNIDX_CACHE="/media/drprabudh/m3/varnova/vnidx_cache"
+VNIDX_CACHE="/home/drprabudh/varnova_db"
 SNPSIFT_JAR="/media/drprabudh/m1/annovar/snpEff/SnpSift.jar"
 DBNSFP_BGZ="/media/drprabudh/m1/annovar/dbNSFP4.7a/dbNSFP4.7a_combined.gz"
 GNOMAD_BGZ="/media/drprabudh/m1/annovar/gnomad_vcf/gnomad.exome.v4.1.vcf.bgz"
@@ -162,7 +162,7 @@ run_timed "SnpEff_gene" "$OUT_DIR/snpeff_gene.vcf" \
 
 log "══════════════════════════════════════════════"
 log " TIER 2: FULL PIPELINE"
-log " Databases: refGene + gnomAD 4.1 exome + ClinVar 2024 + avsnp150"
+log " Databases: refGene + gnomAD 4.1 exome + ClinVar 2024 + avsnp151"
 log "══════════════════════════════════════════════"
 sep
 
@@ -174,8 +174,9 @@ run_timed "VarNova_full" "$OUT_DIR/varnova_full.log" \
         --gene-db   "$DB/hg38_refGene.txt" \
         --filter-db "$DB/hg38_gnomad41_exome.txt" \
         --filter-db "$DB/hg38_clinvar_20240416.txt" \
-        --filter-db "$DB/hg38_avsnp150.txt" \
+        --filter-db "$DB/hg38_avsnp151.txt" \
         --label gnomAD --label ClinVar --label rsID \
+        --cache-dir "$VNIDX_CACHE" \
         --out-dir "$OUT_DIR" \
         -t $THREADS -v
 
@@ -190,7 +191,7 @@ run_timed "ANNOVAR_full" "$OUT_DIR/annovar_full.out" \
         -buildver hg38 \
         -out "$OUT_DIR/annovar_full" \
         -remove \
-        -protocol refGene,gnomad41_exome,clinvar_20240416,avsnp150 \
+        -protocol refGene,gnomad41_exome,clinvar_20240416,avsnp151 \
         -operation g,f,f,f \
         -vcfinput -nastring .
 

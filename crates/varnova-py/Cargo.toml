@@ -1,0 +1,15 @@
+[package]
+name    = "varnova-py"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "varnova"
+crate-type = ["cdylib"]
+
+[dependencies]
+varnova-core = { path = "../varnova-core" }
+varnova-io   = { path = "../varnova-io" }
+varnova-anno = { path = "../varnova-anno" }
+pyo3         = { version = "0.21", features = ["extension-module"] }
+anyhow       = { workspace = true }
