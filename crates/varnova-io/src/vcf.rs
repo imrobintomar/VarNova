@@ -20,6 +20,10 @@ pub struct VcfReader {
     pub parse_vaf: bool,
     /// Buffer for multi-allelic expansion — holds pending ALT alleles
     pending:  Vec<Variant>,
+    /// Count of symbolic ALT alleles (<DEL>, <DUP>, etc.) skipped so far —
+    /// these aren't annotated, and a silent skip would let a user believe
+    /// every VCF row was processed. Logged via `report_skipped()` at EOF.
+    skipped_symbolic: usize,
 }
 
 impl VcfReader {
@@ -73,6 +77,7 @@ impl VcfReader {
             tumor_sample_idx: 0,
             parse_vaf: false,
             pending: Vec::new(),
+            skipped_symbolic: 0,
         })
     }
 
@@ -104,6 +109,13 @@ impl VcfReader {
             self.line_buf.clear();
             let n = self.reader.read_line(&mut self.line_buf)?;
             if n == 0 {
+                if self.skipped_symbolic > 0 {
+                    log::warn!(
+                        "{} symbolic ALT allele(s) (<DEL>, <DUP>, etc.) skipped — \
+                         structural variants are not annotated by this engine",
+                        self.skipped_symbolic
+                    );
+                }
                 return Ok(None);
             }
             let line = self.line_buf.trim_end();
@@ -117,7 +129,7 @@ impl VcfReader {
                 continue;
             }
 
-            let chrom = fields[0].trim_start_matches("chr").to_string();
+            let chrom = varnova_core::types::normalize_chrom(fields[0]);
             let pos: u32 = fields[1]
                 .parse()
                 .with_context(|| format!("bad POS in VCF line: {line}"))?;
@@ -147,8 +159,12 @@ impl VcfReader {
             let mut first: Option<Variant> = None;
             for (alt_idx, alt) in alts.iter().enumerate() {
                 let alt_uc = alt.to_uppercase();
-                // skip symbolic alleles (<DEL>, <DUP>, .)
-                if alt_uc.starts_with('<') || alt_uc == "." {
+                // skip symbolic alleles (<DEL>, <DUP>, .) — not annotated
+                if alt_uc.starts_with('<') {
+                    self.skipped_symbolic += 1;
+                    continue;
+                }
+                if alt_uc == "." {
                     continue;
                 }
                 // VAF extraction from FORMAT+tumor sample (somatic mode only) —

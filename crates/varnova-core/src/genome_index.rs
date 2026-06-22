@@ -37,8 +37,8 @@ impl GenomeIndex {
 
     /// Return all transcripts overlapping [start, end] (1-based, inclusive)
     pub fn query(&self, chrom: &str, start: u32, end: u32) -> Vec<&Transcript> {
-        let chrom_key = chrom.trim_start_matches("chr");
-        let lapper = match self.lappers.get(chrom_key) {
+        let chrom_key = crate::types::normalize_chrom(chrom);
+        let lapper = match self.lappers.get(chrom_key.as_str()) {
             Some(l) => l,
             None => return vec![],
         };

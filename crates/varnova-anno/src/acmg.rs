@@ -8,6 +8,18 @@
 //!   PS  = Strong Pathogenic         BP = Supporting Benign
 //!   PM  = Moderate Pathogenic
 //!   PP  = Supporting Pathogenic
+//!
+//! Implemented: PVS1 (approximate), PM2, PM4, PP3, BA1, BS1, BP4, BP7,
+//! plus a ClinVar-pathogenic override (mislabeled "PS1" in earlier versions
+//! — see comment at that branch).
+//!
+//! NOT implemented (require external curated data this engine doesn't load):
+//!   - True PS1 (same AA change as an established pathogenic variant)
+//!   - PM1 (mutational hot spot / critical domain)
+//!   - PM5 (novel missense at a residue with a different known pathogenic
+//!     missense) — needs a codon-position-keyed pathogenic-variant database
+//!   - PP2/BP1 (gene-level missense intolerance / truncating-only genes)
+//! Callers should not assume full ACMG/AMP coverage from this module.
 
 use varnova_core::types::{Annotation, FuncClass};
 
@@ -91,13 +103,20 @@ pub fn classify_acmg(
         criteria.push("PVS1");
     }
 
-    // PS1: same amino acid change as established pathogenic (ClinVar)
+    // NOTE: this is NOT ACMG PS1 ("same amino acid change as an established
+    // pathogenic variant, via a different nucleotide change"). True PS1 needs
+    // a codon-position-keyed lookup of known pathogenic variants, which this
+    // engine doesn't have. This branch only checks whether ClinVar already
+    // calls *this exact variant* pathogenic — labeled honestly as ClinVar_P.
+    // (The classification is force-set to Pathogenic by the override below
+    // regardless of this score contribution, so this only affects the
+    // reported evidence list, not the final classification.)
     if let Some(sig) = clinvar_sig {
         let sig_lower = sig.to_lowercase();
         if sig_lower.contains("pathogenic") && !sig_lower.contains("likely") &&
            !sig_lower.contains("benign") {
             score += PS;
-            criteria.push("PS1");
+            criteria.push("ClinVar_P");
         }
     }
 

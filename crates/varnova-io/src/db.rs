@@ -206,7 +206,8 @@ impl DbLookup {
 
     /// Look up records — takes `&self` (thread-safe via RwLock caches).
     pub fn lookup(&self, chrom: &str, pos: u32) -> Vec<DbRecord> {
-        let chrom_bare = chrom.trim_start_matches("chr");
+        let chrom_owned = varnova_core::types::normalize_chrom(chrom);
+        let chrom_bare = chrom_owned.as_str();
 
         // SelfContained (NVMe binary): direct lookup, no cache needed — NVMe is fast enough
         if matches!(&self.backend, IndexBackend::SelfContained(_)) {
@@ -429,7 +430,7 @@ fn load_idx(path: &Path) -> Result<(FxHashMap<(String, u32), BinRange>, u32)> {
         let parts: Vec<&str> = line.split('\t').collect();
         if parts.len() < 4 { continue; }
 
-        let chrom      = parts[0].trim_start_matches("chr").to_string();
+        let chrom      = varnova_core::types::normalize_chrom(parts[0]);
         let bin_start: u32 = match parts[1].parse() { Ok(v) => v, Err(_) => continue };
         let offset_s: u64  = match parts[2].parse() { Ok(v) => v, Err(_) => continue };
         let offset_e: u64  = match parts[3].parse() { Ok(v) => v, Err(_) => continue };
@@ -478,7 +479,7 @@ fn parse_chrom_pos(line: &[u8]) -> Option<(String, u32)> {
     let chrom = std::str::from_utf8(fields.next()?).ok()?;
     let pos_s = std::str::from_utf8(fields.next()?).ok()?;
     let pos: u32 = pos_s.trim().parse().ok()?;
-    Some((chrom.trim_start_matches("chr").to_string(), pos))
+    Some((varnova_core::types::normalize_chrom(chrom), pos))
 }
 
 // ── DbRecord ──────────────────────────────────────────────────────────────────
@@ -500,7 +501,7 @@ impl DbRecord {
     fn parse(line: &[u8]) -> Option<Self> {
         let s = std::str::from_utf8(line).ok()?;
         let mut fields = s.split('\t');
-        let chrom  = fields.next()?.trim_start_matches("chr").to_string();
+        let chrom  = varnova_core::types::normalize_chrom(fields.next()?);
         let start  = fields.next()?.parse().ok()?;
         let end    = fields.next()?.parse().ok()?;
         let ref_al = fields.next()?.to_string();

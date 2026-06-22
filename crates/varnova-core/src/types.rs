@@ -7,6 +7,19 @@ pub enum Strand {
     Minus,
 }
 
+/// Normalize a chromosome name: strip "chr" prefix and unify mito naming.
+/// Different DB sources alternate between "M" and "MT" for the mitochondrial
+/// chromosome — without unifying them, gene/filter DB lookups for mito
+/// variants silently return zero hits whenever the two sources disagree.
+pub fn normalize_chrom(s: &str) -> String {
+    let stripped = s.trim_start_matches("chr").trim_start_matches("Chr");
+    if stripped.eq_ignore_ascii_case("MT") {
+        "M".to_string()
+    } else {
+        stripped.to_string()
+    }
+}
+
 impl TryFrom<&str> for Strand {
     type Error = CoreError;
     fn try_from(s: &str) -> Result<Self, Self::Error> {
@@ -190,4 +203,20 @@ pub enum CoreError {
 
     #[error("invalid transcript record: {0}")]
     InvalidTranscript(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_normalize_chrom_strips_prefix_and_unifies_mito() {
+        assert_eq!(normalize_chrom("chr1"), "1");
+        assert_eq!(normalize_chrom("1"), "1");
+        assert_eq!(normalize_chrom("chrM"), "M");
+        assert_eq!(normalize_chrom("chrMT"), "M");
+        assert_eq!(normalize_chrom("MT"), "M");
+        assert_eq!(normalize_chrom("M"), "M");
+        assert_eq!(normalize_chrom("chrX"), "X");
+    }
 }

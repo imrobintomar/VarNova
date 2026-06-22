@@ -50,7 +50,7 @@ pub fn load_refgene(path: &Path) -> Result<GenomeIndex> {
             continue;
         }
 
-        let chrom_clean = chrom.trim_start_matches("chr").to_string();
+        let chrom_clean = varnova_core::types::normalize_chrom(chrom);
 
         let strand = match Strand::try_from(*strand_s) {
             Ok(s) => s,

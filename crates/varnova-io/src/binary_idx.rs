@@ -235,7 +235,8 @@ impl BinaryIndex {
 
     /// Return ALL raw record lines for an entire bin (for block cache).
     pub fn lookup_raw_bin(&self, chrom: &str, bin: u32) -> Vec<&[u8]> {
-        let chrom_bare = chrom.trim_start_matches("chr");
+        let chrom_owned = varnova_core::types::normalize_chrom(chrom);
+        let chrom_bare = chrom_owned.as_str();
         let id = match self.chrom_ids.get(chrom_bare)
             .or_else(|| self.chrom_ids.get(chrom)) {
             Some(id) => *id,
@@ -255,7 +256,8 @@ impl BinaryIndex {
 
     /// Return all raw record lines for (chrom, pos) — v2 self-contained only.
     pub fn lookup_raw(&self, chrom: &str, pos: u32) -> Vec<&[u8]> {
-        let chrom_bare = chrom.trim_start_matches("chr");
+        let chrom_owned = varnova_core::types::normalize_chrom(chrom);
+        let chrom_bare = chrom_owned.as_str();
         let id = match self.chrom_ids.get(chrom_bare)
             .or_else(|| self.chrom_ids.get(chrom)) {
             Some(id) => *id,
@@ -370,7 +372,7 @@ pub fn build_from_txt(txt_path: &Path, idx_path: &Path, out_path: &Path) -> Resu
             if line.starts_with('#') || line.trim().is_empty() { continue; }
             let p: Vec<&str> = line.split('\t').collect();
             if p.len() < 4 { continue; }
-            let chrom = p[0].trim_start_matches("chr").to_string();
+            let chrom = varnova_core::types::normalize_chrom(p[0]);
             let bin:   u32 = match p[1].parse() { Ok(v) => v, Err(_) => continue };
             let start: u64 = match p[2].parse() { Ok(v) => v, Err(_) => continue };
             let end:   u64 = match p[3].parse() { Ok(v) => v, Err(_) => continue };
@@ -586,7 +588,7 @@ fn build_v1_from_idx(idx_path: &Path, out_path: &Path) -> Result<()> {
         if line.starts_with('#') || line.trim().is_empty() { continue; }
         let p: Vec<&str> = line.split('\t').collect();
         if p.len() < 4 { continue; }
-        let chrom = p[0].trim_start_matches("chr").to_string();
+        let chrom = varnova_core::types::normalize_chrom(p[0]);
         let bin:   u32 = match p[1].parse() { Ok(v) => v, Err(_) => continue };
         let start: u64 = match p[2].parse() { Ok(v) => v, Err(_) => continue };
         let end:   u64 = match p[3].parse() { Ok(v) => v, Err(_) => continue };
