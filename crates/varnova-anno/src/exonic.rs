@@ -460,4 +460,54 @@ mod tests {
         assert_eq!(result.func, FuncClass::NonframeshiftDeletion);
         assert_ne!(result.func, FuncClass::NonsynonymousSNV);
     }
+
+    #[test]
+    fn test_minus_strand_insertion_reverse_complements_bases() {
+        use rustc_hash::FxHashMap;
+        use varnova_io::mrna::MrnaDb;
+
+        // single exon 100-200, minus strand, CDS spans the whole exon
+        let exons = vec![(100u32, 200u32)];
+        let tx = make_tx(Strand::Minus, exons, 100, 200);
+
+        let mrna = vec![b'T'; 60]; // no duplication match anywhere
+        let mut map = FxHashMap::default();
+        map.insert("NM_TEST".to_string(), mrna);
+        let db = MrnaDb::from_map(map);
+
+        // insertion of "AGG" (genomic/VCF ALT orientation) at genomic 150
+        let ins = Variant {
+            chrom: "1".to_string(), start: 150, end: 150,
+            ref_al: "-".to_string(), alt_al: "AGG".to_string(),
+            info: None, tumor_vaf: None, vcf_original: None,
+        };
+        let result = classify_coding_indel(&ins, &tx, &db, 1).unwrap();
+        // coding-strand bases must be the reverse complement of genomic ALT "AGG" → "CCT"
+        assert!(result.detail.contains("insCCT"), "detail was: {}", result.detail);
+        assert!(!result.detail.contains("insAGG"), "detail was: {}", result.detail);
+    }
+
+    #[test]
+    fn test_minus_strand_deletion_range_ascending() {
+        use rustc_hash::FxHashMap;
+        use varnova_io::mrna::MrnaDb;
+
+        let exons = vec![(100u32, 200u32)];
+        let tx = make_tx(Strand::Minus, exons, 100, 200);
+
+        let mrna = vec![b'T'; 60];
+        let mut map = FxHashMap::default();
+        map.insert("NM_TEST".to_string(), mrna);
+        let db = MrnaDb::from_map(map);
+
+        // 3-base deletion at genomic 148-150
+        let del = Variant {
+            chrom: "1".to_string(), start: 148, end: 150,
+            ref_al: "AAA".to_string(), alt_al: "-".to_string(),
+            info: None, tumor_vaf: None, vcf_original: None,
+        };
+        let result = classify_coding_indel(&del, &tx, &db, 1).unwrap();
+        // HGVS ranges must be ascending (lower cds position first)
+        assert!(result.detail.contains("c.51_53del"), "detail was: {}", result.detail);
+    }
 }
