@@ -56,7 +56,12 @@ const BP:  i32 = -1;
 ///
 /// Parameters from the annotation pipeline:
 /// - `anno`        : gene annotation (func, ExonicFunc)
-/// - `gnomad_af`   : allele frequency from gnomAD (None if not in DB)
+/// - `gnomad_af`   : allele frequency from gnomAD — `None` if a gnomAD DB was
+///                   loaded but the variant wasn't found in it (true absence).
+///                   Pass `gnomad_loaded = false` when no gnomAD DB is loaded
+///                   at all, so absence-of-evidence isn't scored as evidence.
+/// - `gnomad_loaded` : whether a gnomAD (or equivalent population) filter DB
+///                     was loaded for this run
 /// - `clinvar_sig` : ClinVar significance string (None if not annotated)
 /// - `sift_score`  : SIFT score from dbNSFP (None if unavailable)
 /// - `polyphen_score` : PolyPhen2 HDIV score
@@ -66,6 +71,7 @@ const BP:  i32 = -1;
 pub fn classify_acmg(
     anno:           &Annotation,
     gnomad_af:      Option<f64>,
+    gnomad_loaded:  bool,
     clinvar_sig:    Option<&str>,
     sift_score:     Option<f64>,
     polyphen_score: Option<f64>,
@@ -96,17 +102,19 @@ pub fn classify_acmg(
     }
 
     // PM1: located in mutational hot spot / critical domain
-    // PM2: absent from population databases
+    // PM2: absent from population databases (only meaningful if one was queried)
     if let Some(af) = gnomad_af {
         if af < 0.0001 {
             score += PM;
             criteria.push("PM2");
         }
-    } else {
-        // not in gnomAD at all = even stronger absence
+    } else if gnomad_loaded {
+        // queried gnomAD and found nothing = even stronger absence
         score += PM;
         criteria.push("PM2");
     }
+    // gnomad_loaded == false: no population DB available — absence of
+    // evidence is not evidence of absence, so PM2 is skipped entirely.
 
     // PM4: protein length change (in-frame indel or stoploss)
     if matches!(anno.func, FuncClass::NonframeshiftInsertion | FuncClass::NonframeshiftDeletion |
@@ -206,4 +214,49 @@ pub fn parse_score(s: &str) -> Option<f64> {
     let s = s.trim();
     if s == "." || s.is_empty() { return None; }
     s.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use varnova_core::types::Variant;
+
+    fn dummy_anno(func: FuncClass) -> Annotation {
+        Annotation {
+            variant: Variant {
+                chrom: "1".into(), start: 100, end: 100,
+                ref_al: "A".into(), alt_al: "T".into(),
+                info: None, tumor_vaf: None, vcf_original: None,
+            },
+            func: func.clone(),
+            func_str: func.as_func_str().to_string(),
+            gene: "TEST".into(),
+            gene_detail: String::new(),
+            exonic_func: func.as_exonic_str().to_string(),
+            aa_change_full: String::new(),
+            transcript: String::new(),
+            extra: vec![],
+        }
+    }
+
+    #[test]
+    fn test_pm2_skipped_when_no_gnomad_db_loaded() {
+        let anno = dummy_anno(FuncClass::Intronic);
+        let result = classify_acmg(&anno, None, false, None, None, None, None, None, None);
+        assert!(!result.criteria.contains(&"PM2"));
+    }
+
+    #[test]
+    fn test_pm2_fires_when_gnomad_loaded_and_absent() {
+        let anno = dummy_anno(FuncClass::Intronic);
+        let result = classify_acmg(&anno, None, true, None, None, None, None, None, None);
+        assert!(result.criteria.contains(&"PM2"));
+    }
+
+    #[test]
+    fn test_pm2_fires_when_gnomad_rare() {
+        let anno = dummy_anno(FuncClass::Intronic);
+        let result = classify_acmg(&anno, Some(0.00001), true, None, None, None, None, None, None);
+        assert!(result.criteria.contains(&"PM2"));
+    }
 }

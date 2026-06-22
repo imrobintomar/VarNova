@@ -1025,6 +1025,7 @@ fn run_table(args: TableArgs) -> Result<()> {
                 let gnomad_af = gnomad_col_offset
                     .and_then(|off| db_values.get(off))
                     .and_then(|v| parse_first_score(v));
+                let gnomad_loaded = gnomad_col_offset.is_some();
                 let clinvar_sig = clinvar_col_offset
                     .and_then(|off| db_values.get(off))
                     .map(|s| s.as_str())
@@ -1038,7 +1039,7 @@ fn run_table(args: TableArgs) -> Result<()> {
                     None => (None, None, None, None, None),
                 };
 
-                let result = classify_acmg(&anno, gnomad_af, clinvar_sig,
+                let result = classify_acmg(&anno, gnomad_af, gnomad_loaded, clinvar_sig,
                     sift, polyphen, cadd, revel, alpha);
                 let evidence = if result.criteria.is_empty() {
                     ".".to_string()

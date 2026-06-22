@@ -94,9 +94,9 @@ pub fn annotate_gene_thresh(
     // to get ExonicFunc + canonical AAChange. All other transcripts use fast
     // classification (no mRNA lookup), matching ANNOVAR's performance profile.
     let mut best_func   = FuncClass::Intergenic;
+    let mut best_exonic_func = ".".to_string();
     let mut gene_set    = std::collections::BTreeSet::new();
     let mut gene_detail_parts: Vec<String> = Vec::new();
-    let mut exonic_set  = std::collections::BTreeSet::new();
     let mut aa_parts:   Vec<String> = Vec::new();
     let mut first_tx    = String::new();
     let mut canonical_done = std::collections::HashSet::new(); // gene → mRNA done
@@ -114,13 +114,15 @@ pub fn annotate_gene_thresh(
             gene_set.insert(tx.gene.clone());
             if first_tx.is_empty() { first_tx = tx.name.split('#').next().unwrap_or("").to_string(); }
 
-            if anno.func < best_func { best_func = anno.func.clone(); }
+            // ExonicFunc.refGene reflects only the single worst-case consequence
+            // across all overlapping transcripts (ANNOVAR convention), not a list.
+            if anno.func < best_func {
+                best_func = anno.func.clone();
+                best_exonic_func = anno.exonic_func.clone();
+            }
 
             if !anno.gene_detail.is_empty() {
                 gene_detail_parts.push(anno.gene_detail);
-            }
-            if !anno.exonic_func.is_empty() && anno.exonic_func != "." {
-                exonic_set.insert(anno.exonic_func);
             }
             if !anno.aa_change.is_empty() {
                 aa_parts.push(anno.aa_change);
@@ -134,8 +136,7 @@ pub fn annotate_gene_thresh(
 
     let gene_str    = gene_set.into_iter().collect::<Vec<_>>().join(",");
     let gene_detail = gene_detail_parts.join(",");
-    let exonic_func = if exonic_set.is_empty() { ".".to_string() }
-                      else { exonic_set.into_iter().collect::<Vec<_>>().join(",") };
+    let exonic_func = best_exonic_func;
     let aa_change_full = aa_parts.join(",");
     let func_str    = best_func.as_func_str().to_string();
 

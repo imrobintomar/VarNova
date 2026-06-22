@@ -159,7 +159,6 @@ impl PhenotypeDb {
             // also check parent dirs (user placed it in varnova root)
             dir.parent().and_then(|p| Some(p.join("mim2gene.txt"))).unwrap_or_default(),
             dir.parent().and_then(|p| p.parent()).and_then(|p| Some(p.join("mim2gene.txt"))).unwrap_or_default(),
-            std::path::PathBuf::from("/media/drprabudh/m3/varnova/mim2gene.txt"),
         ];
 
         for mim_path in &mim2gene_candidates {
@@ -327,7 +326,6 @@ impl PhenotypeDb {
         let candidates = [
             std::env::var("VARNOVA_PHENOTYPE_DB").ok().map(PathBuf::from),
             dirs_next_home().map(|h| h.join("varnova_db/phenotype")),
-            Some(PathBuf::from("/home/drprabudh/varnova_db/phenotype")),
         ];
         for c in candidates.into_iter().flatten() {
             if c.join("phenotype_to_genes.txt").exists()

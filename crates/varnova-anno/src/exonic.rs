@@ -190,8 +190,15 @@ pub fn classify_coding_indel(
     let cds_pos = mrna_pos - cds_mrna_start + 1; // 1-based CDS position
 
     if variant.is_insertion() {
-        // insertion: ref="-", alt=bases
-        let ins = variant.alt_al.as_bytes();
+        // insertion: ref="-", alt=bases (given on the genomic/plus strand by VCF
+        // convention). On a minus-strand transcript the coding-strand sequence
+        // is the reverse complement of those bases.
+        let ins_owned: Vec<u8> = if tx.strand == Strand::Minus {
+            variant.alt_al.as_bytes().iter().rev().map(|&b| complement(b)).collect()
+        } else {
+            variant.alt_al.as_bytes().to_vec()
+        };
+        let ins = ins_owned.as_slice();
         let ins_len = ins.len() as u32;
 
         // check for duplication (HGVS: c.5266dup vs c.5266_5267ins)
@@ -234,12 +241,23 @@ pub fn classify_coding_indel(
 
     if variant.is_deletion() {
         let del_len = variant.end - variant.start + 1;
-        let cdna = if del_len == 1 {
-            format!("c.{}del", cds_pos)
+
+        // cds_pos comes from variant.start; on a minus-strand transcript,
+        // variant.start maps to the HIGHER cds coordinate than variant.end
+        // (mRNA runs opposite to genomic direction), so the raw pair can come
+        // back reversed. Always resolve to (lower, higher) explicitly.
+        let (cds_del_start, cds_del_end) = if del_len == 1 {
+            (cds_pos, cds_pos)
         } else {
             let (mrna_end, _) = calc_positions(variant.end, tx)?;
-            let cds_end = mrna_end - cds_mrna_start + 1;
-            format!("c.{}_{}del", cds_pos, cds_end)
+            let raw_cds_end = mrna_end - cds_mrna_start + 1;
+            (cds_pos.min(raw_cds_end), cds_pos.max(raw_cds_end))
+        };
+
+        let cdna = if del_len == 1 {
+            format!("c.{}del", cds_del_start)
+        } else {
+            format!("c.{}_{}del", cds_del_start, cds_del_end)
         };
 
         let func = if del_len % 3 == 0 {
@@ -248,9 +266,9 @@ pub fn classify_coding_indel(
             FuncClass::FrameshiftDeletion
         };
 
-        let aa_pos = (cds_pos - 1) / 3 + 1;
+        let aa_pos = (cds_del_start - 1) / 3 + 1;
         let prot = if func == FuncClass::FrameshiftDeletion {
-            let codon_start = (cds_mrna_start as usize - 1) + ((cds_pos as usize - 1) / 3) * 3;
+            let codon_start = (cds_mrna_start as usize - 1) + ((cds_del_start as usize - 1) / 3) * 3;
             if codon_start + 2 < mrna.len() {
                 let wt_codon = [mrna[codon_start], mrna[codon_start+1], mrna[codon_start+2]];
                 let wt_aa = translate(&wt_codon, mito);
@@ -258,8 +276,8 @@ pub fn classify_coding_indel(
             } else { "p.?".into() }
         } else {
             // in-frame deletion: p.Lys41del or p.Lys41_Arg43del
-            let aa_end = (cds_pos + del_len - 2) / 3 + 1;
-            let codon_s = (cds_mrna_start as usize - 1) + ((cds_pos as usize - 1) / 3) * 3;
+            let aa_end = (cds_del_end - 1) / 3 + 1;
+            let codon_s = (cds_mrna_start as usize - 1) + ((cds_del_start as usize - 1) / 3) * 3;
             let wt_aa_s = if codon_s + 2 < mrna.len() {
                 let c = [mrna[codon_s], mrna[codon_s+1], mrna[codon_s+2]];
                 aa3(translate(&c, mito)).to_string()
