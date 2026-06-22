@@ -114,7 +114,19 @@ pub enum FuncClass {
     UTR5,
     UTR3,
     Intronic,
+    // NOTE: tried ranking NcRNA/NcRNAIntronic above UTR/Intronic globally to
+    // match ANNOVAR's cross-gene tie-break (e.g. MTOR coding-intronic vs.
+    // MTOR-AS1 ncRNA-intronic, where ANNOVAR picks the ncRNA one) — but
+    // ANNOVAR's real behavior is gene-aware: for the SAME gene's own
+    // coding + non-coding transcript isoforms (e.g. SCNN1D), it prefers the
+    // coding transcript's classification instead. A flat severity order
+    // can't represent both rules at once (verified: doing so traded a
+    // 1,942-case win for an 8,807-case regression). Fixing this properly
+    // needs two-level precedence — per-gene representative classification
+    // first (prefer coding isoform), then cross-gene tie-break (prefer
+    // ncRNA) — not implemented here; see gene.rs annotate_gene_thresh.
     NcRNA,
+    NcRNAIntronic,
     Upstream,
     Downstream,
     Intergenic,
@@ -141,6 +153,7 @@ impl FuncClass {
             FuncClass::UTR3                        => "UTR3",
             FuncClass::Intronic                    => "intronic",
             FuncClass::NcRNA                       => "ncRNA_exonic",
+            FuncClass::NcRNAIntronic               => "ncRNA_intronic",
             FuncClass::Upstream                    => "upstream",
             FuncClass::Downstream                  => "downstream",
             FuncClass::Intergenic                  => "intergenic",

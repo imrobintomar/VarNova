@@ -77,7 +77,18 @@ pub fn annotate_gene_thresh(
     mrna_db:           Option<&MrnaDb>,
     splicing_threshold: u32,
 ) -> Annotation {
-    let mut transcripts = index.query(&variant.chrom, variant.start, variant.end);
+    // Widen the query window by the up/downstream thresholds — GenomeIndex
+    // only returns transcripts whose interval overlaps the query range, so
+    // without this widening, a variant merely *near* a gene (not inside it)
+    // would never even be considered, and the upstream/downstream distance
+    // checks in classify_tx below could never fire (always falling through
+    // to "intergenic" instead).
+    let flank = UPSTREAM_THRESHOLD.max(DOWNSTREAM_THRESHOLD);
+    let mut transcripts = index.query(
+        &variant.chrom,
+        variant.start.saturating_sub(flank),
+        variant.end + flank,
+    );
 
     // Sort: NM_ first, then by CDS length descending (MANE Select proxy)
     transcripts.sort_by(|a, b| {
@@ -89,49 +100,57 @@ pub fn annotate_gene_thresh(
         return intergenic(variant);
     }
 
-    // Annotate every overlapping transcript; group by gene.
-    // mRNA (codon-aware) is called only for the FIRST coding transcript per gene
-    // to get ExonicFunc + canonical AAChange. All other transcripts use fast
-    // classification (no mRNA lookup), matching ANNOVAR's performance profile.
-    let mut best_func   = FuncClass::Intergenic;
-    let mut best_exonic_func = ".".to_string();
-    let mut gene_set    = std::collections::BTreeSet::new();
-    let mut gene_detail_parts: Vec<String> = Vec::new();
-    let mut aa_parts:   Vec<String> = Vec::new();
-    let mut first_tx    = String::new();
-    let mut canonical_done = std::collections::HashSet::new(); // gene → mRNA done
+    // Annotate every overlapping transcript. mRNA (codon-aware classification)
+    // runs for every coding transcript — a previous "only the first coding
+    // transcript per gene" shortcut left other transcripts with a placeholder
+    // NonsynonymousSNV classification that then won the most-severe-wins
+    // aggregation below even when truly synonymous, silently corrupting
+    // ExonicFunc.refGene for any gene with 2+ coding transcripts.
+    //
+    // Two passes: first classify everything and find the single most severe
+    // func (matches ANNOVAR's Func.refGene/ExonicFunc.refGene semantics).
+    // Second pass only aggregates Gene/GeneDetail/AAChange from transcripts
+    // that share that same best func — otherwise widening the query window
+    // for upstream/downstream detection (above) would pull in unrelated
+    // flanking genes' names into Gene.refGene for what's really an exonic
+    // variant in a completely different gene.
+    let mut classified: Vec<(String, String, TxAnno)> = Vec::new(); // (gene, tx_id, anno)
 
     for tx in &transcripts {
-        // Use mRNA only for the first coding transcript per gene
-        let use_mrna = if tx.is_coding() && !canonical_done.contains(&tx.gene) {
-            canonical_done.insert(tx.gene.clone());
-            true
-        } else {
-            false
-        };
-
+        let use_mrna = tx.is_coding();
         if let Some(anno) = classify_tx(variant, tx, if use_mrna { mrna_db } else { None }, splicing_threshold) {
-            gene_set.insert(tx.gene.clone());
-            if first_tx.is_empty() { first_tx = tx.name.split('#').next().unwrap_or("").to_string(); }
-
-            // ExonicFunc.refGene reflects only the single worst-case consequence
-            // across all overlapping transcripts (ANNOVAR convention), not a list.
-            if anno.func < best_func {
-                best_func = anno.func.clone();
-                best_exonic_func = anno.exonic_func.clone();
-            }
-
-            if !anno.gene_detail.is_empty() {
-                gene_detail_parts.push(anno.gene_detail);
-            }
-            if !anno.aa_change.is_empty() {
-                aa_parts.push(anno.aa_change);
-            }
+            let tx_id = tx.name.split('#').next().unwrap_or("").to_string();
+            classified.push((tx.gene.clone(), tx_id, anno));
         }
     }
 
-    if best_func == FuncClass::Intergenic {
+    if classified.is_empty() {
         return intergenic(variant);
+    }
+
+    let best_func = classified.iter().map(|(_, _, a)| a.func.clone()).min().unwrap();
+
+    let mut gene_set = std::collections::BTreeSet::new();
+    let mut gene_detail_parts: Vec<String> = Vec::new();
+    let mut aa_parts: Vec<String> = Vec::new();
+    let mut best_exonic_func = ".".to_string();
+    let mut first_tx = String::new();
+
+    for (gene, tx_id, anno) in &classified {
+        if anno.func != best_func {
+            continue;
+        }
+        gene_set.insert(gene.clone());
+        if first_tx.is_empty() { first_tx = tx_id.clone(); }
+        if best_exonic_func == "." && anno.exonic_func != "." {
+            best_exonic_func = anno.exonic_func.clone();
+        }
+        if !anno.gene_detail.is_empty() {
+            gene_detail_parts.push(anno.gene_detail.clone());
+        }
+        if !anno.aa_change.is_empty() {
+            aa_parts.push(anno.aa_change.clone());
+        }
     }
 
     let gene_str    = gene_set.into_iter().collect::<Vec<_>>().join(",");
@@ -166,12 +185,21 @@ fn classify_tx(
     let tx_id   = tx.name.split('#').next().unwrap_or(&tx.name).to_string();
     let gene    = &tx.gene;
 
-    // upstream / downstream
+    // upstream / downstream — strand-aware: on a minus-strand transcript,
+    // transcription runs right-to-left in genomic coordinates, so the side
+    // with the lower genomic position is actually downstream (3'), and the
+    // higher-position side is upstream (5'). Swap labels and thresholds
+    // accordingly instead of always treating "genomically before" as upstream.
+    let left_func  = if tx.strand == Strand::Plus { FuncClass::Upstream } else { FuncClass::Downstream };
+    let right_func = if tx.strand == Strand::Plus { FuncClass::Downstream } else { FuncClass::Upstream };
+    let left_threshold  = if tx.strand == Strand::Plus { UPSTREAM_THRESHOLD } else { DOWNSTREAM_THRESHOLD };
+    let right_threshold = if tx.strand == Strand::Plus { DOWNSTREAM_THRESHOLD } else { UPSTREAM_THRESHOLD };
+
     if v_end < tx.tx_start {
         let dist = tx.tx_start - v_end;
-        if dist <= UPSTREAM_THRESHOLD {
+        if dist <= left_threshold {
             return Some(TxAnno {
-                func:        FuncClass::Upstream,
+                func:        left_func,
                 gene_detail: format!("{tx_id}(dist={dist})"),
                 exonic_func: ".".into(),
                 aa_change:   String::new(),
@@ -181,9 +209,9 @@ fn classify_tx(
     }
     if v_start > tx.tx_end {
         let dist = v_start - tx.tx_end;
-        if dist <= DOWNSTREAM_THRESHOLD {
+        if dist <= right_threshold {
             return Some(TxAnno {
-                func:        FuncClass::Downstream,
+                func:        right_func,
                 gene_detail: format!("{tx_id}(dist={dist})"),
                 exonic_func: ".".into(),
                 aa_change:   String::new(),
@@ -266,7 +294,7 @@ fn classify_tx(
     if in_exon { return None; }
 
     // intronic
-    let func = if coding { FuncClass::Intronic } else { FuncClass::NcRNA };
+    let func = if coding { FuncClass::Intronic } else { FuncClass::NcRNAIntronic };
     Some(TxAnno {
         func,
         gene_detail: tx_id.clone(),
