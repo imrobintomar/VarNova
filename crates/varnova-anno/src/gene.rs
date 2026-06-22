@@ -303,12 +303,12 @@ fn classify_coding_tx(
         // fallback without mRNA
         let (func, exonic_func) = if variant.is_insertion() {
             let ins_len = variant.alt_al.len() as u32;
-            let f = if ins_len % 3 == 0 { FuncClass::NonsynonymousSNV } else { FuncClass::FrameshiftInsertion };
+            let f = if ins_len % 3 == 0 { FuncClass::NonframeshiftInsertion } else { FuncClass::FrameshiftInsertion };
             let ef = f.as_exonic_str().to_string();
             (f, ef)
         } else {
             let del_len = variant.end - variant.start + 1;
-            let f = if del_len % 3 == 0 { FuncClass::NonsynonymousSNV } else { FuncClass::FrameshiftDeletion };
+            let f = if del_len % 3 == 0 { FuncClass::NonframeshiftDeletion } else { FuncClass::FrameshiftDeletion };
             let ef = f.as_exonic_str().to_string();
             (f, ef)
         };
@@ -318,7 +318,7 @@ fn classify_coding_tx(
 
     if variant.ref_al.len() != 1 || variant.alt_al.len() != 1 {
         let len = variant.ref_al.len() as u32;
-        let func = if len % 3 == 0 { FuncClass::NonsynonymousSNV }
+        let func = if len % 3 == 0 { FuncClass::NonframeshiftBlockSubstitution }
                    else             { FuncClass::FrameshiftBlockSubstitution };
         let exonic_func = func.as_exonic_str().to_string();
         return TxAnno { func, gene_detail: String::new(), exonic_func,

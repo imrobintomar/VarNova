@@ -108,9 +108,9 @@ pub fn classify_acmg(
         criteria.push("PM2");
     }
 
-    // PM4: protein length change
-    if matches!(anno.func, FuncClass::FrameshiftInsertion | FuncClass::FrameshiftDeletion |
-                FuncClass::NonsynonymousSNV) && anno.exonic_func.contains("nonframeshift") {
+    // PM4: protein length change (in-frame indel or stoploss)
+    if matches!(anno.func, FuncClass::NonframeshiftInsertion | FuncClass::NonframeshiftDeletion |
+                FuncClass::NonframeshiftBlockSubstitution | FuncClass::StopLoss) {
         score += PM;
         criteria.push("PM4");
     }

@@ -210,7 +210,7 @@ pub fn classify_coding_indel(
         };
 
         let func = if ins_len % 3 == 0 {
-            FuncClass::NonsynonymousSNV  // in-frame
+            FuncClass::NonframeshiftInsertion
         } else {
             FuncClass::FrameshiftInsertion
         };
@@ -243,7 +243,7 @@ pub fn classify_coding_indel(
         };
 
         let func = if del_len % 3 == 0 {
-            FuncClass::NonsynonymousSNV  // in-frame
+            FuncClass::NonframeshiftDeletion
         } else {
             FuncClass::FrameshiftDeletion
         };

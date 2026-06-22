@@ -1007,6 +1007,9 @@ fn run_table(args: TableArgs) -> Result<()> {
                         | varnova_core::types::FuncClass::StopLoss
                         | varnova_core::types::FuncClass::StartLoss
                         | varnova_core::types::FuncClass::NonsynonymousSNV
+                        | varnova_core::types::FuncClass::NonframeshiftInsertion
+                        | varnova_core::types::FuncClass::NonframeshiftDeletion
+                        | varnova_core::types::FuncClass::NonframeshiftBlockSubstitution
                         | varnova_core::types::FuncClass::SplicingVariant => "TIER_III",
                         _ => "TIER_IV",   // synonymous, intronic, intergenic — likely passenger
                     }
