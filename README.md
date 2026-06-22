@@ -27,25 +27,25 @@
 
 ## Features
 
-- **Fastest annotation tool** — 14× faster than ANNOVAR, 10.7× faster than VEP, 86× faster than SnpEff
-- **ANNOVAR-compatible output** — identical columns: `Func.refGene`, `Gene.refGene`, `GeneDetail.refGene`, `ExonicFunc.refGene`, `AAChange.refGene`
-- **Automatic gene-disease annotation** — 7 extra columns added to every variant with zero configuration:
-  - `GenCC_Classification` — gene-disease confidence (Definitive/Strong/Moderate/Limited)
-  - `ClinGen_Validity` — ClinGen expert-curated gene validity
-  - `OMIM_Inheritance` — inheritance pattern (AD/AR/XL/MT)
-  - `OMIM_Gene_MIM` — OMIM gene MIM number (links to omim.org/entry/MIM)
-  - `HPO_Disease_Count` — number of HPO-associated diseases
-  - `Disease_Names` — top disease names from HPO/HPOA
-  - `PanelApp_Panels` — Genomics England clinical panels (Green/Amber)
-- **Codon-aware classification** — `synonymous SNV`, `nonsynonymous SNV`, `stopgain`, `stoploss`, `startloss` via mRNA FASTA (auto-detected)
-- **HGVS notation** — `NM_001005484:exon1:c.421A>G:p.Thr141Ala` for SNVs and indels
-- **All transcripts** — comma-separated AAChange for every overlapping transcript
-- **Multi-allelic expansion** — one row per ALT allele (matches ANNOVAR exactly)
-- **Binary database format** — `.vnidx` on NVMe for maximum speed
-- **ACMG auto-classification** — automated Pathogenic/VUS/Benign (9 criteria)
-- **Python API** — PyO3 bindings for Jupyter/Snakemake/Nextflow
-- **Stdin pipe** — `bcftools sort vcf | varnova table --input -`
-- **Single binary** — no Perl, Java, or Python runtime needed
+- **Fastest annotation tool** - 14× faster than ANNOVAR, 10.7× faster than VEP, 86× faster than SnpEff
+- **ANNOVAR-compatible output** - identical columns: `Func.refGene`, `Gene.refGene`, `GeneDetail.refGene`, `ExonicFunc.refGene`, `AAChange.refGene`
+- **Automatic gene-disease annotation** - 7 extra columns added to every variant with zero configuration:
+  - `GenCC_Classification` - gene-disease confidence (Definitive/Strong/Moderate/Limited)
+  - `ClinGen_Validity` - ClinGen expert-curated gene validity
+  - `OMIM_Inheritance` - inheritance pattern (AD/AR/XL/MT)
+  - `OMIM_Gene_MIM` - OMIM gene MIM number (links to omim.org/entry/MIM)
+  - `HPO_Disease_Count` - number of HPO-associated diseases
+  - `Disease_Names` - top disease names from HPO/HPOA
+  - `PanelApp_Panels` - Genomics England clinical panels (Green/Amber)
+- **Codon-aware classification** - `synonymous SNV`, `nonsynonymous SNV`, `stopgain`, `stoploss`, `startloss` via mRNA FASTA (auto-detected)
+- **HGVS notation** - `NM_001005484:exon1:c.421A>G:p.Thr141Ala` for SNVs and indels
+- **All transcripts** - comma-separated AAChange for every overlapping transcript
+- **Multi-allelic expansion** - one row per ALT allele (matches ANNOVAR exactly)
+- **Binary database format** - `.vnidx` on NVMe for maximum speed
+- **ACMG auto-classification** - automated Pathogenic/VUS/Benign (9 criteria)
+- **Python API** - PyO3 bindings for Jupyter/Snakemake/Nextflow
+- **Stdin pipe** - `bcftools sort vcf | varnova table --input -`
+- **Single binary** - no Perl, Java, or Python runtime needed
 
 ---
 
@@ -57,11 +57,11 @@
 | Input | 89,052 variants (GATK HaplotypeCaller, exome, hg38) |
 | Filter DBs | gnomAD 4.1 exome + ClinVar 2024 + dbSNP 151 (`.vnidx` on NVMe) |
 
-### Tier 1 — Gene Annotation Only
+### Tier 1 - Gene Annotation Only
 
 | Tool | Wall Time | Speed | vs VarNova |
 |------|-----------|-------|-----------|
-| **VarNova** | **0.8 s** | **111,315 v/s** | — |
+| **VarNova** | **0.8 s** | **111,315 v/s** |  |
 | ANNOVAR 2020 | 7.3 s | 12,198 v/s | 9.1× slower |
 | SnpEff 5.2a | 53.6 s | 1,661 v/s | 67× slower |
 | VEP 115.2 | 69.5 s | 1,281 v/s | 87× slower |
@@ -70,10 +70,10 @@
 
 | Tool | Wall Time | Speed | Output | vs VarNova |
 |------|-----------|-------|--------|-----------|
-| **VarNova** | **18.9 s** | **4,711 v/s** | **90,188** | — |
+| **VarNova** | **18.9 s** | **4,711 v/s** | **90,188** | - |
 | ANNOVAR 2020 | 263.8 s | 337 v/s | 90,188 | **14× slower** |
 | VEP 115.2 | 202.4 s | 439 v/s | 89,052 | **10.7× slower** |
-| SnpEff 5.2a | 1,619 s | 54 v/s | — | **86× slower** |
+| SnpEff 5.2a | 1,619 s | 54 v/s | - | **86× slower** |
 
 > VarNova and ANNOVAR produce identical output variant counts (90,188).
 
@@ -89,27 +89,11 @@ tar -xzf varnova-linux-x86_64.tar.gz
 mv varnova ~/.local/bin/
 varnova --version
 ```
-
-### Build from source
-
-```bash
-# Source code is private — contact author for access
-# Binary available at: https://github.com/imrobintomar/VarNova/releases
-```
-
-### Build fully static binary (runs on any Linux)
-
-```bash
-sudo apt install musl-tools
-RUSTFLAGS='-C target-feature=+crt-static' \
-  cargo build --release --target x86_64-unknown-linux-musl
-```
-
 ---
 
 ## Databases
 
-VarNova downloads databases directly — **no ANNOVAR installation required**:
+VarNova downloads databases directly :
 
 ```bash
 # List all available databases
@@ -119,7 +103,7 @@ varnova download --list
 varnova download --db-dir humandb/ --genome hg38 \
   refGene gnomad41_exome clinvar avsnp151
 
-# Download + convert to binary format in one step (fastest performance)
+# Download + convert to binary format in one step 
 varnova download --db-dir humandb/ --genome hg38 \
   --convert --vnidx-dir ~/varnova_db/ \
   refGene gnomad41_exome clinvar avsnp151
@@ -158,7 +142,7 @@ varnova convert humandb/hg38_dbnsfp47a.txt        --out-dir ~/varnova_db/
 
 ## Phenotype Databases
 
-Download once — VarNova loads them automatically on every run:
+Download once - VarNova loads them automatically on every run:
 
 ```bash
 bash scripts/download_phenotype_dbs.sh ~/varnova_db/phenotype/
@@ -201,7 +185,7 @@ Commands:
   examples  Show worked examples
 ```
 
-### `table` — Full annotation pipeline
+### `table` - Full annotation pipeline
 
 ```bash
 varnova table \
@@ -213,7 +197,7 @@ varnova table \
   --threads    48
 ```
 
-**Multiple samples — databases loaded once:**
+**Multiple samples - databases loaded once:**
 
 ```bash
 varnova table \
@@ -241,7 +225,7 @@ bcftools sort sample.vcf | varnova table \
 
 Tab-separated, ANNOVAR multianno-compatible column names.
 
-### Standard columns (always present)
+### Standard columns
 
 ```
 Chr  Start  End  Ref  Alt
@@ -253,7 +237,7 @@ Chr  Start  End  Ref  Alt
   [DB columns...]     all columns from each filter database
 ```
 
-### Phenotype columns (automatic when databases downloaded)
+### Phenotype columns automatic when databases downloaded
 
 ```
   GenCC_Classification   Definitive | Strong | Moderate | Limited | No_Known_Disease
@@ -267,12 +251,7 @@ Chr  Start  End  Ref  Alt
 
 ---
 
-## Python API
 
-```bash
-pip install maturin
-cd crates/varnova-py && maturin develop --release
-```
 
 ```python
 import varnova
@@ -395,6 +374,6 @@ varnova/
 
 ## License
 
-VarNova Non-Commercial Research License — free for academic, educational, and
+VarNova Non-Commercial Research License - free for academic, educational, and
 non-commercial research use. Commercial use requires prior written permission
 from the copyright holder. See [LICENSE](LICENSE) for full terms.
