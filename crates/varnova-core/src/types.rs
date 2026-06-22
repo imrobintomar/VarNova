@@ -131,6 +131,23 @@ pub enum FuncClass {
     Downstream,
     Intergenic,
     Unknown,
+    // A variant that genuinely sits in an exon, but whose transcript's CDS
+    // failed integrity validation (doesn't start with ATG and/or doesn't end
+    // in a stop codon — e.g. a malformed refGene entry). ANNOVAR defers to
+    // "unknown" in this situation; Func.refGene still reports "exonic" (it
+    // really is exonic), but ExonicFunc.refGene/AAChange.refGene report
+    // "unknown"/"UNKNOWN".
+    //
+    // Deliberately placed LAST (lowest severity of all) — this must never
+    // win the most-severe-wins tie-break across overlapping transcripts.
+    // Originally placed near the top (with the other exonic categories),
+    // which caused one isoform's invalid-CDS result to override a
+    // DIFFERENT, perfectly valid isoform's confident synonymous/
+    // nonsynonymous call for the same gene (verified: AGRN NM_198576's CDS
+    // is valid ATG...TGA, but NM_001305275 sharing the same locus apparently
+    // isn't, and UnknownExonic's high rank let it win regardless). It should
+    // only "win" when it's the only classification available for a variant.
+    UnknownExonic,
 }
 
 impl FuncClass {
@@ -147,6 +164,7 @@ impl FuncClass {
             FuncClass::NonframeshiftInsertion       => "exonic",
             FuncClass::NonframeshiftDeletion        => "exonic",
             FuncClass::NonframeshiftBlockSubstitution => "exonic",
+            FuncClass::UnknownExonic                => "exonic",
             FuncClass::SynonymousSNV               => "exonic",
             FuncClass::SplicingVariant             => "splicing",
             FuncClass::UTR5                        => "UTR5",
@@ -175,6 +193,7 @@ impl FuncClass {
             FuncClass::NonframeshiftDeletion        => "nonframeshift deletion",
             FuncClass::NonframeshiftBlockSubstitution => "nonframeshift substitution",
             FuncClass::SynonymousSNV               => "synonymous SNV",
+            FuncClass::UnknownExonic               => "unknown",
             _ => ".",
         }
     }

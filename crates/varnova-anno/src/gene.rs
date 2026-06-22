@@ -318,6 +318,12 @@ fn classify_coding_tx(
     if variant.is_insertion() || variant.is_deletion() {
         if let Some(db) = mrna_db {
             if let Some(exonic) = classify_coding_indel(variant, tx, db, exon_no) {
+                if exonic.func == FuncClass::UnknownExonic {
+                    return TxAnno {
+                        func: exonic.func, gene_detail: String::new(),
+                        exonic_func: "unknown".into(), aa_change: "UNKNOWN".into(),
+                    };
+                }
                 let hgvs = exonic.detail.splitn(2, ':')
                     .nth(1).unwrap_or("").replace(';', ":");
                 let exonic_func = exonic.func.as_exonic_str().to_string();
@@ -357,6 +363,12 @@ fn classify_coding_tx(
     // SNV — use mRNA for codon-aware annotation
     if let Some(db) = mrna_db {
         if let Some(exonic) = classify_coding_snv(variant, tx, db) {
+            if exonic.func == FuncClass::UnknownExonic {
+                return TxAnno {
+                    func: exonic.func, gene_detail: String::new(),
+                    exonic_func: "unknown".into(), aa_change: "UNKNOWN".into(),
+                };
+            }
             // exonic.detail = "NM_xxx:c.421A>G;p.Thr141Ala"
             let hgvs = exonic.detail.splitn(2, ':')
                 .nth(1).unwrap_or("").replace(';', ":");
@@ -425,6 +437,45 @@ mod tests {
         Variant { chrom: chrom.to_string(), start: pos, end: pos,
                   ref_al: ref_al.to_string(), alt_al: alt_al.to_string(),
                   info: None, tumor_vaf: None, vcf_original: None }
+    }
+
+    #[test]
+    fn test_unknown_exonic_does_not_override_other_transcripts_valid_call() {
+        use rustc_hash::FxHashMap;
+        use varnova_io::mrna::MrnaDb;
+
+        // Two transcripts of the same gene overlapping the same position:
+        // NM_A has a valid CDS (ATG...stop), NM_B's CDS doesn't end in a
+        // stop codon (malformed, like NM_017940/NBPF1 in a real refGene
+        // file). The gene-level call must use NM_A's confident classification,
+        // not silently fall back to "unknown" just because NM_B is invalid.
+        let tx_a = Transcript {
+            name: "NM_A#1#99".to_string(), gene: "TESTGENE".to_string(),
+            chrom: "1".to_string(), strand: Strand::Plus,
+            tx_start: 100, tx_end: 200, cds_start: 110, cds_end: 121,
+            exons: vec![(100, 200)], cds_len: 12, mrna_len: 101,
+        };
+        let tx_b = Transcript {
+            name: "NM_B#1#99".to_string(), gene: "TESTGENE".to_string(),
+            chrom: "1".to_string(), strand: Strand::Plus,
+            tx_start: 100, tx_end: 200, cds_start: 110, cds_end: 121,
+            exons: vec![(100, 200)], cds_len: 12, mrna_len: 101,
+        };
+        let index = GenomeIndex::build(vec![tx_a, tx_b]);
+
+        let mut mrna_a = vec![b'A'; 10];
+        mrna_a.extend_from_slice(b"ATGCCCGGGTAA"); // valid ORF
+        let mut mrna_b = vec![b'A'; 10];
+        mrna_b.extend_from_slice(b"ATGCCCGGGAAG"); // invalid: no stop codon
+
+        let mut map = FxHashMap::default();
+        map.insert("NM_A".to_string(), mrna_a);
+        map.insert("NM_B".to_string(), mrna_b);
+        let db = MrnaDb::from_map(map);
+
+        let anno = annotate_gene(&snv("1", 113, "C", "T"), &index, Some(&db));
+        assert_ne!(anno.func, FuncClass::UnknownExonic, "exonic_func={}", anno.exonic_func);
+        assert_ne!(anno.exonic_func, "unknown");
     }
 
     #[test]

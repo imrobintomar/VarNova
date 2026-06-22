@@ -30,6 +30,11 @@ pub fn classify_coding_snv(
 
     let mrna = mrna_db.get(&tx.name)?;
 
+    if !cds_is_valid(tx, mrna) {
+        let tx_id = tx.name.split('#').next().unwrap_or(&tx.name);
+        return Some(ExonicAnnotation { func: FuncClass::UnknownExonic, detail: format!("{tx_id}:?:?") });
+    }
+
     let (mrna_pos, cds_mrna_start) = calc_positions(variant.start, tx)?;
 
     // variant is in UTR — not a coding SNV
@@ -154,6 +159,38 @@ fn genomic_to_mrna_minus(pos: u32, exons: &[(u32, u32)]) -> Option<u32> {
     None
 }
 
+/// Validate that a transcript's CDS, as recorded in the gene DB, actually
+/// starts with ATG and ends in a stop codon. ANNOVAR defers to "unknown"
+/// for any transcript that fails this check rather than trust a CDS/reading
+/// frame it can't validate (seen empirically: NM_017940/NBPF1 in hg38
+/// refGene has a CDS ending "AAG", not a stop codon — a malformed database
+/// entry, not a real biological frameshift in this specific variant).
+fn cds_is_valid(tx: &Transcript, mrna: &[u8]) -> bool {
+    let (cds_mrna_start, cds_mrna_end) = match tx.strand {
+        Strand::Plus => (
+            genomic_to_mrna_plus(tx.cds_start, &tx.exons),
+            genomic_to_mrna_plus(tx.cds_end, &tx.exons),
+        ),
+        Strand::Minus => (
+            genomic_to_mrna_minus(tx.cds_end, &tx.exons),
+            genomic_to_mrna_minus(tx.cds_start, &tx.exons),
+        ),
+    };
+    let (Some(s), Some(e)) = (cds_mrna_start, cds_mrna_end) else { return false };
+    if s == 0 || s > e || e as usize > mrna.len() {
+        return false;
+    }
+    let cds = &mrna[(s - 1) as usize..e as usize];
+    if cds.len() < 6 || cds.len() % 3 != 0 {
+        return false;
+    }
+    let mito = tx.chrom == "M" || tx.chrom == "MT";
+    let starts_with_atg = &cds[0..3] == b"ATG";
+    let stop_codon = [cds[cds.len() - 3], cds[cds.len() - 2], cds[cds.len() - 1]];
+    let ends_with_stop = translate(&stop_codon, mito) == b'*';
+    starts_with_atg && ends_with_stop
+}
+
 fn complement(b: u8) -> u8 {
     match b {
         b'A' => b'T', b'T' => b'A', b'G' => b'C', b'C' => b'G', _ => b'N',
@@ -184,6 +221,10 @@ pub fn classify_coding_indel(
     let mrna = mrna_db.get(&tx.name)?;
     let tx_id = tx.name.split('#').next().unwrap_or(&tx.name);
     let mito  = tx.chrom == "M" || tx.chrom == "MT";
+
+    if !cds_is_valid(tx, mrna) {
+        return Some(ExonicAnnotation { func: FuncClass::UnknownExonic, detail: format!("{tx_id}:?:?") });
+    }
 
     let (mrna_pos, cds_mrna_start) = calc_positions(variant.start, tx)?;
     if mrna_pos < cds_mrna_start { return None; }
@@ -420,12 +461,13 @@ mod tests {
         use varnova_io::mrna::MrnaDb;
 
         // exon: genomic 100-200, CDS starts at 110, UTR = 10 A's then CDS
+        // CDS must be a valid ORF (ATG...stop) to pass cds_is_valid().
         let exons     = vec![(100u32, 200u32)];
         let cds_start = 110u32;
-        let tx = make_tx(Strand::Plus, exons, cds_start, 199);
+        let tx = make_tx(Strand::Plus, exons, cds_start, 121);
 
         let mut mrna = vec![b'A'; 10]; // UTR
-        mrna.extend_from_slice(b"AAACCCGGGTTT"); // 4 in-frame codons of CDS
+        mrna.extend_from_slice(b"ATGCCCGGGTAA"); // Met-Pro-Gly-Stop, valid ORF
         let mut map = FxHashMap::default();
         map.insert("NM_TEST".to_string(), mrna);
         let db = MrnaDb::from_map(map);
@@ -466,11 +508,14 @@ mod tests {
         use rustc_hash::FxHashMap;
         use varnova_io::mrna::MrnaDb;
 
-        // single exon 100-200, minus strand, CDS spans the whole exon
+        // single exon 100-200, minus strand. CDS spans mRNA positions 1-60
+        // (genomic 141-200) — must be a valid ORF (ATG...stop) for cds_is_valid().
         let exons = vec![(100u32, 200u32)];
-        let tx = make_tx(Strand::Minus, exons, 100, 200);
+        let tx = make_tx(Strand::Minus, exons, 141, 200);
 
-        let mrna = vec![b'T'; 60]; // no duplication match anywhere
+        let mut mrna = b"ATG".to_vec();
+        mrna.extend(std::iter::repeat(b'T').take(54)); // no duplication match anywhere
+        mrna.extend_from_slice(b"TAA");
         let mut map = FxHashMap::default();
         map.insert("NM_TEST".to_string(), mrna);
         let db = MrnaDb::from_map(map);
@@ -492,10 +537,14 @@ mod tests {
         use rustc_hash::FxHashMap;
         use varnova_io::mrna::MrnaDb;
 
+        // CDS spans mRNA positions 1-60 (genomic 141-200) — must be a valid
+        // ORF (ATG...stop) for cds_is_valid().
         let exons = vec![(100u32, 200u32)];
-        let tx = make_tx(Strand::Minus, exons, 100, 200);
+        let tx = make_tx(Strand::Minus, exons, 141, 200);
 
-        let mrna = vec![b'T'; 60];
+        let mut mrna = b"ATG".to_vec();
+        mrna.extend(std::iter::repeat(b'T').take(54));
+        mrna.extend_from_slice(b"TAA");
         let mut map = FxHashMap::default();
         map.insert("NM_TEST".to_string(), mrna);
         let db = MrnaDb::from_map(map);
@@ -509,5 +558,32 @@ mod tests {
         let result = classify_coding_indel(&del, &tx, &db, 1).unwrap();
         // HGVS ranges must be ascending (lower cds position first)
         assert!(result.detail.contains("c.51_53del"), "detail was: {}", result.detail);
+    }
+
+    #[test]
+    fn test_malformed_cds_defers_to_unknown_exonic() {
+        use rustc_hash::FxHashMap;
+        use varnova_io::mrna::MrnaDb;
+
+        // exon 100-200, plus strand, CDS = "ATGCCCGGGAAG" — starts with ATG
+        // but does NOT end in a stop codon (AAG = Lys), same defect found in
+        // NM_017940 (NBPF1) in a real hg38 refGene database.
+        let exons = vec![(100u32, 200u32)];
+        let tx = make_tx(Strand::Plus, exons, 110, 121);
+
+        let mut mrna = vec![b'A'; 10];
+        mrna.extend_from_slice(b"ATGCCCGGGAAG");
+        let mut map = FxHashMap::default();
+        map.insert("NM_TEST".to_string(), mrna);
+        let db = MrnaDb::from_map(map);
+
+        // SNV inside the CDS — should defer to unknown, not confidently translate
+        let snv = Variant {
+            chrom: "1".to_string(), start: 113, end: 113,
+            ref_al: "C".to_string(), alt_al: "T".to_string(),
+            info: None, tumor_vaf: None, vcf_original: None,
+        };
+        let result = classify_coding_snv(&snv, &tx, &db);
+        assert_eq!(result.unwrap().func, FuncClass::UnknownExonic);
     }
 }

@@ -41,6 +41,7 @@ benchmark/accuracy/*.csv
 *.bgz
 *.tbi
 *.tsv
+*.bed
 
 # Logs
 *.log
@@ -48,3 +49,5 @@ benchmark/accuracy/*.csv
 # Temporary files
 *.tmp
 *.cache
+*.validation.txt
+*.REPRODUCIBILITY.md

@@ -45,12 +45,22 @@ pub fn load_refgene(path: &Path) -> Result<GenomeIndex> {
                 continue;
             };
 
-        // skip alternative haplotype chromosomes
-        if chrom.contains("hap") || chrom.contains("random") || chrom.contains("Un_") {
+        let chrom_clean = varnova_core::types::normalize_chrom(chrom);
+
+        // Skip non-primary-assembly contigs (alt haplotypes, fix patches,
+        // random/unplaced scaffolds — e.g. chr11_KI270903v1_alt). These
+        // contigs often duplicate a RefSeq transcript ID that also exists on
+        // the primary chromosome (e.g. NM_001170820 appears on both chr11
+        // and chr11_KI270903v1_alt); since MrnaDb keys sequences by bare
+        // transcript name only (not locus), loading both would let whichever
+        // one is read last silently overwrite the other in the mRNA lookup,
+        // corrupting codon-aware classification for the primary-chromosome
+        // copy regardless of which locus is actually being annotated.
+        let is_primary = matches!(chrom_clean.as_str(), "X" | "Y" | "M")
+            || chrom_clean.parse::<u32>().map_or(false, |n| (1..=22).contains(&n));
+        if !is_primary {
             continue;
         }
-
-        let chrom_clean = varnova_core::types::normalize_chrom(chrom);
 
         let strand = match Strand::try_from(*strand_s) {
             Ok(s) => s,
