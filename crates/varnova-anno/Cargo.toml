@@ -9,3 +9,4 @@ varnova-io   = { path = "../varnova-io" }
 anyhow       = { workspace = true }
 rayon        = { workspace = true }
 log          = { workspace = true }
+rustc-hash   = { workspace = true }

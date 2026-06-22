@@ -398,10 +398,3 @@ varnova/
 VarNova Non-Commercial Research License — free for academic, educational, and
 non-commercial research use. Commercial use requires prior written permission
 from the copyright holder. See [LICENSE](LICENSE) for full terms.
-
-## Acknowledgements
-
-Compatible with [ANNOVAR](https://annovar.openbioinformatics.org/) databases.
-Gene-disease annotations from [HPO](https://hpo.jax.org/), [GenCC](https://thegencc.org/),
-[ClinGen](https://clinicalgenome.org/), [OMIM](https://omim.org/),
-and [PanelApp](https://panelapp.genomicsengland.co.uk/).

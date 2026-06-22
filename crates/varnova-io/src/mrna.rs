@@ -70,4 +70,9 @@ impl MrnaDb {
     pub fn len(&self) -> usize {
         self.sequences.len()
     }
+
+    /// Construct directly from a pre-built sequence map (used in tests).
+    pub fn from_map(sequences: FxHashMap<String, Vec<u8>>) -> Self {
+        Self { sequences }
+    }
 }

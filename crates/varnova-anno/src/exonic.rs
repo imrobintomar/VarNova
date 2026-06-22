@@ -395,4 +395,51 @@ mod tests {
         assert_eq!(translate(&ref_codon, false), b'F'); // Phe
         assert_eq!(translate(&alt_codon, false), b'F'); // Phe → synonymous ✓
     }
+
+    #[test]
+    fn test_inframe_indel_is_nonframeshift_not_nonsynonymous() {
+        use rustc_hash::FxHashMap;
+        use varnova_io::mrna::MrnaDb;
+
+        // exon: genomic 100-200, CDS starts at 110, UTR = 10 A's then CDS
+        let exons     = vec![(100u32, 200u32)];
+        let cds_start = 110u32;
+        let tx = make_tx(Strand::Plus, exons, cds_start, 199);
+
+        let mut mrna = vec![b'A'; 10]; // UTR
+        mrna.extend_from_slice(b"AAACCCGGGTTT"); // 4 in-frame codons of CDS
+        let mut map = FxHashMap::default();
+        map.insert("NM_TEST".to_string(), mrna);
+        let db = MrnaDb::from_map(map);
+
+        // 3-base in-frame insertion at first CDS position (genomic 110)
+        let ins = Variant {
+            chrom: "1".to_string(),
+            start: 110,
+            end:   110,
+            ref_al: "-".to_string(),
+            alt_al: "GGG".to_string(),
+            info: None,
+            tumor_vaf: None,
+            vcf_original: None,
+        };
+        let result = classify_coding_indel(&ins, &tx, &db, 1).unwrap();
+        assert_eq!(result.func, FuncClass::NonframeshiftInsertion);
+        assert_ne!(result.func, FuncClass::NonsynonymousSNV);
+
+        // 3-base in-frame deletion spanning genomic 110-112
+        let del = Variant {
+            chrom: "1".to_string(),
+            start: 110,
+            end:   112,
+            ref_al: "AAA".to_string(),
+            alt_al: "-".to_string(),
+            info: None,
+            tumor_vaf: None,
+            vcf_original: None,
+        };
+        let result = classify_coding_indel(&del, &tx, &db, 1).unwrap();
+        assert_eq!(result.func, FuncClass::NonframeshiftDeletion);
+        assert_ne!(result.func, FuncClass::NonsynonymousSNV);
+    }
 }
