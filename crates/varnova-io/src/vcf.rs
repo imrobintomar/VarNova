@@ -13,6 +13,11 @@ pub struct VcfReader {
     pub samples: Vec<String>,
     line_buf: String,
     pub passthrough_headers: Vec<String>,
+    /// 0-based index of the tumor sample column (fields[9 + tumor_sample_idx]).
+    /// Default 0 = first sample. Set via set_tumor_sample() before reading.
+    pub tumor_sample_idx: usize,
+    /// When true, parse FORMAT+sample fields to populate Variant::tumor_vaf.
+    pub parse_vaf: bool,
     /// Buffer for multi-allelic expansion — holds pending ALT alleles
     pending:  Vec<Variant>,
 }
@@ -60,7 +65,32 @@ impl VcfReader {
         }
 
         line_buf.clear();
-        Ok(Self { reader, samples, line_buf, passthrough_headers, pending: Vec::new() })
+        Ok(Self {
+            reader,
+            samples,
+            line_buf,
+            passthrough_headers,
+            tumor_sample_idx: 0,
+            parse_vaf: false,
+            pending: Vec::new(),
+        })
+    }
+
+    /// Enable VAF parsing from FORMAT+sample fields (somatic mode).
+    pub fn enable_vaf_parsing(&mut self, tumor_sample: Option<&str>) {
+        self.parse_vaf = true;
+        if let Some(name) = tumor_sample {
+            if let Ok(idx) = name.parse::<usize>() {
+                self.tumor_sample_idx = idx;
+            } else if let Some(pos) = self.samples.iter().position(|s| s == name) {
+                self.tumor_sample_idx = pos;
+            } else {
+                log::warn!(
+                    "tumor sample '{}' not found in VCF; known samples: [{}]; using first",
+                    name, self.samples.join(", ")
+                );
+            }
+        }
     }
 
     /// Returns the next variant (one per ALT allele for multi-allelics), or None at EOF.
@@ -103,6 +133,16 @@ impl VcfReader {
                 None
             };
 
+            // VAF extraction from FORMAT+tumor sample (somatic mode only)
+            let tumor_vaf = if self.parse_vaf {
+                let fmt = fields.get(8).copied().unwrap_or("");
+                let sample_col = 9 + self.tumor_sample_idx;
+                let sample = fields.get(sample_col).copied().unwrap_or("");
+                extract_vaf(fmt, sample)
+            } else {
+                None
+            };
+
             // expand multi-allelic: CTT→C,CT → two Variant records
             let alts: Vec<&str> = alt_field.split(',').collect();
 
@@ -122,6 +162,7 @@ impl VcfReader {
                     ref_al:       ref_norm,
                     alt_al:       alt_norm,
                     info:         info.clone(),
+                    tumor_vaf,
                     vcf_original: vcf_original.clone(),
                 };
                 if first.is_none() {
@@ -197,6 +238,96 @@ fn normalize_vcf_alleles(
     // complex indel (substitution of different lengths)
     let end = trimmed_pos + ref_core.len() as u32 - 1;
     (trimmed_pos, end, ref_core.to_string(), alt_core.to_string())
+}
+
+/// Extract tumor VAF from VCF FORMAT and sample fields.
+///
+/// Handles the four most common somatic caller conventions:
+///   MuTect2 / GATK     : FORMAT=GT:AD:AF:DP  → AF field directly
+///   Strelka2 / bcftools : FORMAT=GT:AD:DP:…   → compute alt_AD / total_AD
+///   VarScan2            : FORMAT=GT:GQ:DP:RD:AD:FREQ:… → FREQ field (strip %)
+///   DeepVariant / bcftools norm : FORMAT=GT:GQ:DP:AD:VAF:… → VAF field
+///   Fallback            : GT-based (0/0→0.0, 0/1→0.5, 1/1→1.0)
+pub fn extract_vaf(fmt: &str, sample: &str) -> Option<f32> {
+    if fmt.is_empty() || sample.is_empty() || sample == "." {
+        return None;
+    }
+
+    let fmt_keys: Vec<&str> = fmt.split(':').collect();
+    let smp_vals: Vec<&str> = sample.split(':').collect();
+
+    // helper: find index of a FORMAT key (case-insensitive)
+    let find = |key: &str| -> Option<usize> {
+        fmt_keys.iter().position(|k| k.eq_ignore_ascii_case(key))
+    };
+    let val = |idx: usize| -> Option<&str> {
+        smp_vals.get(idx).copied().filter(|v| !v.is_empty() && *v != ".")
+    };
+
+    // 1. Direct AF field (MuTect2, DeepSomatic)
+    if let Some(i) = find("AF") {
+        if let Some(v) = val(i) {
+            // may be multi-allelic "0.12,0.03" — take first alt
+            let first = v.split(',').next().unwrap_or(v);
+            if let Ok(f) = first.parse::<f32>() {
+                return Some(f.clamp(0.0, 1.0));
+            }
+        }
+    }
+
+    // 2. Direct VAF field (some bcftools / deepvariant outputs)
+    if let Some(i) = find("VAF") {
+        if let Some(v) = val(i) {
+            let first = v.split(',').next().unwrap_or(v);
+            if let Ok(f) = first.parse::<f32>() {
+                return Some(f.clamp(0.0, 1.0));
+            }
+        }
+    }
+
+    // 3. FREQ field — VarScan2 style ("15.32%")
+    if let Some(i) = find("FREQ") {
+        if let Some(v) = val(i) {
+            let stripped = v.trim_end_matches('%');
+            if let Ok(f) = stripped.parse::<f32>() {
+                return Some((f / 100.0).clamp(0.0, 1.0));
+            }
+        }
+    }
+
+    // 4. Compute from AD field — "ref_count,alt_count[,alt2_count,…]"
+    if let Some(i) = find("AD") {
+        if let Some(v) = val(i) {
+            let counts: Vec<u32> = v.split(',')
+                .filter_map(|s| s.parse().ok())
+                .collect();
+            if counts.len() >= 2 {
+                let total: u32 = counts.iter().sum();
+                if total > 0 {
+                    // sum of all alt allele counts / total
+                    let alt_total: u32 = counts[1..].iter().sum();
+                    return Some(alt_total as f32 / total as f32);
+                }
+            }
+        }
+    }
+
+    // 5. GT fallback — rough estimate when no depth info
+    if let Some(i) = find("GT") {
+        if let Some(v) = val(i) {
+            let sep = if v.contains('|') { '|' } else { '/' };
+            let alleles: Vec<&str> = v.split(sep).collect();
+            let n = alleles.len() as f32;
+            let alt_count = alleles.iter()
+                .filter(|a| **a != "0" && **a != "." && !a.is_empty())
+                .count() as f32;
+            if n > 0.0 {
+                return Some(alt_count / n);
+            }
+        }
+    }
+
+    None
 }
 
 /// Simpler: read whole VCF into a Vec<Variant> (for small files / testing)

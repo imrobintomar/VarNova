@@ -63,6 +63,20 @@ impl DbLookup {
     pub fn open_with_cache(path: &Path, cache_dir: Option<&Path>) -> Result<Self> {
         let name = path.file_name().unwrap().to_str().unwrap().to_string();
 
+        // ── 0. path IS already a .vnidx — open directly, no .txt needed ──────
+        if path.extension().and_then(|e| e.to_str()) == Some("vnidx") {
+            let bidx = BinaryIndex::open(path)
+                .with_context(|| format!("cannot open .vnidx: {}", path.display()))?;
+            let headers = bidx.headers.clone();
+            return Ok(Self {
+                mmap: None,
+                backend: IndexBackend::SelfContained(bidx),
+                headers,
+                cache: std::sync::RwLock::new(None),
+                bin_cache: std::sync::RwLock::new(None),
+            });
+        }
+
         // ── 1. self-contained .vnidx in cache dir (best: no .txt needed) ─────
         if let Some(cdir) = cache_dir {
             let vnidx2 = cdir.join(format!("{name}.vnidx"));

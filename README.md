@@ -3,7 +3,7 @@
 **VarNova** is a robust high-performance genomic variant annotation platform written in Rust that combines ultra-fast annotation, codon-aware variant interpretation, HGVS generation, automatic gene–disease annotation, ACMG-based classification, multi-database integration, Python API support, and parallel processing into a single scalable engine for clinical and research genomics.with automatic gene-disease context from HPO, GenCC, ClinGen, OMIM, and PanelApp.
 
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange?logo=rust)](https://www.rust-lang.org/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: Non-Commercial](https://img.shields.io/badge/License-Non--Commercial-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey)]()
 [![Python](https://img.shields.io/badge/Python-bindings-blue?logo=python)](crates/varnova-py/)
 
@@ -149,7 +149,7 @@ Available databases:
 mkdir -p ~/varnova_db
 
 varnova convert humandb/hg38_gnomad41_exome.txt  --out-dir ~/varnova_db/
-varnova convert humandb/hg38_clinvar_20240730.txt --out-dir ~/varnova_db/
+varnova convert humandb/hg38_clinvar_20260606.txt --out-dir ~/varnova_db/
 varnova convert humandb/hg38_avsnp151.txt         --out-dir ~/varnova_db/
 varnova convert humandb/hg38_dbnsfp47a.txt        --out-dir ~/varnova_db/
 ```
@@ -207,7 +207,7 @@ Commands:
 varnova table \
   --input      sample.vcf \
   --gene-db    humandb/hg38_refGene.txt \
-  --filter-db  hg38_gnomad41_exome.txt,hg38_clinvar_20240730.txt,hg38_avsnp151.txt \
+  --filter-db  hg38_gnomad41_exome.txt,hg38_clinvar_20260606.txt,hg38_avsnp151.txt \
   --cache-dir  ~/varnova_db/ \
   --out-dir    results/ \
   --threads    48
@@ -219,7 +219,7 @@ varnova table \
 varnova table \
   --input proband.vcf --input father.vcf --input mother.vcf \
   --gene-db   humandb/hg38_refGene.txt \
-  --filter-db hg38_gnomad41_exome.txt,hg38_clinvar_20240730.txt \
+  --filter-db hg38_gnomad41_exome.txt,hg38_clinvar_20260606.txt \
   --cache-dir ~/varnova_db/ \
   --out-dir   results/
 ```
@@ -281,7 +281,7 @@ import varnova
 ann = varnova.VarnovaAnnotator("humandb/hg38_refGene.txt")
 ann.add_filter_db("hg38_gnomad41_exome.txt", label="gnomAD_AF",
                   cache_dir="~/varnova_db")
-ann.add_filter_db("hg38_clinvar_20240730.txt", label="ClinVar",
+ann.add_filter_db("hg38_clinvar_20260606.txt", label="ClinVar",
                   cache_dir="~/varnova_db")
 
 # Single variant
@@ -316,7 +316,7 @@ print(candidates[["gene","exonic_func","aa_change","gnomAD_AF","disease_names"]]
 varnova table \
   --input sample.vcf \
   --gene-db   humandb/hg38_refGene.txt \
-  --filter-db hg38_gnomad41_exome.txt,hg38_clinvar_20240730.txt,hg38_avsnp151.txt,hg38_dbnsfp47a.txt \
+  --filter-db hg38_gnomad41_exome.txt,hg38_clinvar_20260606.txt,hg38_avsnp151.txt,hg38_dbnsfp47a.txt \
   --cache-dir ~/varnova_db/ \
   --out-dir results/ -v
 ```
@@ -327,7 +327,7 @@ varnova table \
 varnova table \
   --input tumor.vcf \
   --gene-db   humandb/hg38_refGene.txt \
-  --filter-db hg38_gnomad41_exome.txt,hg38_clinvar_20240730.txt,hg38_cosmic84_coding.txt \
+  --filter-db hg38_gnomad41_exome.txt,hg38_clinvar_20260606.txt,hg38_cosmic84_coding.txt \
   --cache-dir ~/varnova_db/ \
   --out-dir results/
 ```
@@ -338,7 +338,7 @@ varnova table \
 varnova table \
   --input proband.vcf --input father.vcf --input mother.vcf \
   --gene-db   humandb/hg38_refGene.txt \
-  --filter-db hg38_gnomad41_exome.txt,hg38_clinvar_20240730.txt,hg38_intervar_20180118.txt \
+  --filter-db hg38_gnomad41_exome.txt,hg38_clinvar_20260606.txt,hg38_intervar_20180118.txt \
   --cache-dir ~/varnova_db/ \
   --out-dir trio_results/ -v
 ```
@@ -395,7 +395,9 @@ varnova/
 
 ## License
 
-MIT License — see [LICENSE](LICENSE) for details.
+VarNova Non-Commercial Research License — free for academic, educational, and
+non-commercial research use. Commercial use requires prior written permission
+from the copyright holder. See [LICENSE](LICENSE) for full terms.
 
 ## Acknowledgements
 

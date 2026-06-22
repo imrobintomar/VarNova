@@ -8,7 +8,7 @@ set -uo pipefail   # NOTE: no -e — pipes with head cause SIGPIPE under -e
 
 DBNSFP_DIR="/media/drprabudh/m1/annovar/dbNSFP4.7a"
 GNOMAD_DIR="/media/drprabudh/m1/annovar/gnomad_vcf"
-CLINVAR_ANNOVAR="/media/drprabudh/m1/annovar/hg38_humandb/hg38_clinvar_20240416.txt"
+CLINVAR_ANNOVAR="/media/drprabudh/m1/annovar2025/annovar/humandb/hg38_clinvar_20260606.txt"
 VEP_CACHE="/media/drprabudh/m1/vep_cache"
 THREADS=48
 

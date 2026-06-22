@@ -365,6 +365,7 @@ mod tests {
             ref_al: "T".to_string(),
             alt_al: "C".to_string(),
             info:   None,
+            tumor_vaf: None,
             vcf_original: None,
         };
 

@@ -27,6 +27,10 @@ pub struct Variant {
     pub ref_al:  String,
     pub alt_al:  String,
     pub info:    Option<String>,
+    /// Tumor variant allele fraction parsed from VCF FORMAT field.
+    /// Populated in somatic mode from AF/AD/VAF/FREQ FORMAT keys.
+    /// None in germline mode or when FORMAT is absent.
+    pub tumor_vaf: Option<f32>,
     /// Original VCF columns 3–N (ID QUAL FILTER INFO FORMAT sample…) tab-joined.
     /// Populated only when --passthrough is active; None otherwise.
     pub vcf_original: Option<String>,

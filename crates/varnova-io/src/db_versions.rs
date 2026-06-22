@@ -10,11 +10,16 @@ const CHECK_INTERVAL_DAYS: u64 = 7; // check at most once per week
 /// Updated with each VarNova release.
 static KNOWN_LATEST: &[(&str, &str, &str)] = &[
     // (pattern_in_filename,  latest_version,  update_url)
-    ("clinvar",    "20240730", "https://ftp.ncbi.nlm.nih.gov/pub/clinvar/vcf_GRCh38/"),
-    ("gnomad41",   "4.1",      "https://gnomad.broadinstitute.org/downloads"),
+    // ── Germline ─────────────────────────────────────────────────────────────
+    ("clinvar",    "20260606", "https://ftp.ncbi.nlm.nih.gov/pub/clinvar/vcf_GRCh38/"),
+    ("gnomad41",   "4.1.1",    "https://gnomad.broadinstitute.org/downloads"),
     ("dbnsfp47",   "4.7a",     "https://sites.google.com/site/jpopgen/dbNSFP"),
     ("avsnp151",   "151",      "https://ftp.ncbi.nlm.nih.gov/snp/latest_release/"),
-    ("refGene",    "2024",     "https://hgdownload.soe.ucsc.edu/goldenPath/hg38/database/"),
+    ("refGene",    "2026",     "https://hgdownload.soe.ucsc.edu/goldenPath/hg38/database/"),
+    // ── Somatic ──────────────────────────────────────────────────────────────
+    ("cosmic",     "v100",     "https://cancer.sanger.ac.uk/cosmic/download"),
+    ("clinvar_somatic", "20260606", "https://ftp.ncbi.nlm.nih.gov/pub/clinvar/vcf_GRCh38/"),
+    ("civic",      "nightly",  "https://civicdb.org/releases"),
 ];
 
 /// Check if DB files in `db_dir` are outdated and print warnings.

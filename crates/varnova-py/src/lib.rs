@@ -105,6 +105,7 @@ impl VarnovaAnnotator {
             ref_al:       ref_al.to_uppercase(),
             alt_al:       alt_al.to_uppercase(),
             info:         None,
+            tumor_vaf:    None,
             vcf_original: None,
         };
 

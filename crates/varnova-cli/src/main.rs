@@ -5,10 +5,36 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use rayon::prelude::*;
 
-use varnova_anno::{annotate_filter, annotate_gene, gene::annotate_gene_thresh,
-                  PhenotypeDb, gene_disease_columns, phenotype::phenotype_score};
+use varnova_anno::{annotate_filter, annotate_gene, gene::{annotate_gene_thresh, load_mane_select},
+                  PhenotypeDb, gene_disease_columns, phenotype::phenotype_score,
+                  classify_acmg};
 use varnova_io::{build_from_annovar_idx, build_from_txt, load_refgene, DbLookup, MrnaDb, VcfReader};
 use varnova_io::db_versions::check_db_versions;
+
+// ── Config file (~/.varnova.toml) ────────────────────────────────────────────
+
+#[derive(serde::Deserialize, Default)]
+struct VarnovaConfig {
+    gene_db:      Option<String>,
+    cache_dir:    Option<String>,
+    threads:      Option<usize>,
+    phenotype_db: Option<String>,
+    mane_file:    Option<String>,
+}
+
+fn load_config() -> VarnovaConfig {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let config_path = std::path::Path::new(&home).join(".varnova.toml");
+    if config_path.exists() {
+        if let Ok(content) = std::fs::read_to_string(&config_path) {
+            if let Ok(cfg) = toml::from_str::<VarnovaConfig>(&content) {
+                log::info!("config loaded from ~/.varnova.toml");
+                return cfg;
+            }
+        }
+    }
+    VarnovaConfig::default()
+}
 
 // ── DB path resolver ──────────────────────────────────────────────────────────
 
@@ -18,6 +44,15 @@ use varnova_io::db_versions::check_db_versions;
 /// Resolve DB filenames to absolute paths.
 /// Clap already splits on commas via value_delimiter — each entry is one filename.
 /// Bare filenames (no directory) are looked up next to the gene DB, then CWD.
+/// Parse a numeric score that may be "." (missing) or dbNSFP-style
+/// semicolon/comma-separated multi-transcript values (e.g. "0.5;0.7,.").
+/// Returns the first parseable value.
+fn parse_first_score(s: &str) -> Option<f64> {
+    if s.is_empty() || s == "." { return None; }
+    s.split(|c| c == ';' || c == ',')
+        .find_map(|p| p.trim().parse::<f64>().ok())
+}
+
 fn resolve_db_paths(raw: &[String], db_dir: &std::path::Path) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     for name in raw {
@@ -90,8 +125,8 @@ fn resolve_mrna(gene_db: &std::path::Path, override_path: Option<&PathBuf>) -> O
 #[command(
     name    = "varnova",
     version = "0.1.0",
-    author  = "VarNova Project",
-    about   = "VarNova — fast genomic variant annotator written in Rust",
+    author  = "Robin Kumar (AIIMS, New Delhi) | ORCID: 0009-0002-9084-2019",
+    about   = "VarNova — high-performance genomic variant annotator written in Rust",
     long_about = "\
 VarNova annotates genomic variants (SNVs, indels, block substitutions) against
 gene databases (refGene, knownGene, ensGene) and filter databases (gnomAD,
@@ -106,9 +141,9 @@ DATABASES (download to your humandb/ directory):
               hg38_ensGene.txt       Ensembl gene definitions
               hg38_knownGene.txt     UCSC KnownGene definitions
 
-  Filter DBs  hg38_gnomad41_exome.txt    gnomAD v4.1 exome allele frequencies
-              hg38_gnomad41_genome.txt   gnomAD v4.1 genome allele frequencies
-              hg38_clinvar_20240730.txt  ClinVar clinical significance
+  Filter DBs  hg38_gnomad41_exome.txt    gnomAD v4.1.1 exome allele frequencies
+              hg38_gnomad41_genome.txt   gnomAD v4.1.1 genome allele frequencies
+              hg38_clinvar_20260606.txt  ClinVar clinical significance
               hg38_avsnp151.txt          dbSNP 151 variant IDs
               hg38_dbnsfp47a.txt         dbNSFP 4.7a functional scores
               hg38_cosmic84_coding.txt   COSMIC somatic mutations
@@ -121,7 +156,7 @@ QUICK START:
   varnova table -i patient.vcf \\
     --gene-db humandb/hg38_refGene.txt \\
     --filter-db humandb/hg38_gnomad41_exome.txt \\
-    --filter-db humandb/hg38_clinvar_20240730.txt \\
+    --filter-db humandb/hg38_clinvar_20260606.txt \\
     --label gnomAD_AF --label ClinVar \\
     -o annotated.tsv -v",
     after_help = "Run 'varnova <COMMAND> --help' for detailed options and examples.",
@@ -265,7 +300,7 @@ OUTPUT COLUMNS:
 SUPPORTED DATABASE TYPES:
   Population frequency   hg38_gnomad41_exome.txt, hg38_gnomad41_genome.txt
                          hg38_avsnp151.txt, hg38_esp6500siv2_all.txt
-  Clinical               hg38_clinvar_20240730.txt, hg38_intervar_20180118.txt
+  Clinical               hg38_clinvar_20260606.txt, hg38_intervar_20180118.txt
   Functional scores      hg38_dbnsfp47a.txt, hg38_revel.txt, hg38_mcap.txt
   Somatic                hg38_Cosmic_GenomeScreensMutant_v100.txt
   Splicing               hg38_dbscsnv11.txt",
@@ -275,11 +310,11 @@ EXAMPLES:
   varnova filter -i patient.vcf -d humandb/hg38_gnomad41_exome.txt -l gnomAD_AF
 
   # Look up ClinVar, write to file
-  varnova filter -i patient.vcf -d humandb/hg38_clinvar_20240730.txt \\
+  varnova filter -i patient.vcf -d humandb/hg38_clinvar_20260606.txt \\
     -l ClinVar_Sig -o clinvar_hits.tsv
 
   # Filter to only variants found in ClinVar (pipe to awk)
-  varnova filter -i patient.vcf -d humandb/hg38_clinvar_20240730.txt -l ClinVar \\
+  varnova filter -i patient.vcf -d humandb/hg38_clinvar_20260606.txt -l ClinVar \\
     | awk -F'\\t' '$7==\"YES\"'",
 )]
 struct FilterArgs {
@@ -335,20 +370,24 @@ EXAMPLES:
   varnova table -i patient.vcf \\
     --gene-db   humandb/hg38_refGene.txt \\
     --filter-db humandb/hg38_gnomad41_exome.txt \\
-    --filter-db humandb/hg38_clinvar_20240730.txt \\
+    --filter-db humandb/hg38_clinvar_20260606.txt \\
     --label gnomAD_AF --label ClinVar \\
     -o annotated.tsv -v
 
-  # Comprehensive panel: gene + gnomAD + ClinVar + dbSNP + dbNSFP + COSMIC
-  varnova table -i tumor.vcf \\
+  # Somatic tumor annotation (MuTect2 / Strelka2 VCF)
+  varnova table -i tumor.vcf --mode somatic \\
     --gene-db   humandb/hg38_refGene.txt \\
     --filter-db humandb/hg38_gnomad41_exome.txt \\
-    --filter-db humandb/hg38_clinvar_20240730.txt \\
-    --filter-db humandb/hg38_avsnp151.txt \\
-    --filter-db humandb/hg38_dbnsfp47a.txt \\
+    --filter-db humandb/hg38_clinvar_20260606.txt \\
     --filter-db humandb/hg38_Cosmic_GenomeScreensMutant_v100.txt \\
-    --label gnomAD_AF --label ClinVar --label rsID --label dbNSFP --label COSMIC \\
+    --label gnomAD_AF --label ClinVar --label COSMIC \\
     -o tumor_annotated.tsv -t 16 -vv
+  # Adds TUMOR_VAF, GERMLINE_FILTER, VICC_TIER columns automatically
+
+  # Tumor-normal pair (specify which VCF sample column is tumor)
+  varnova table -i tumor_normal.vcf --mode somatic --tumor-sample TUMOR \\
+    --gene-db humandb/hg38_refGene.txt \\
+    --filter-db humandb/hg38_gnomad41_exome.txt -o out.tsv
 
   # Use Ensembl genes instead of RefSeq
   varnova table -i patient.vcf \\
@@ -389,8 +428,8 @@ struct TableArgs {
     /// Bare filenames are resolved relative to the --gene-db directory.
     ///
     /// Examples:
-    ///   --filter-db hg38_dbnsfp47a.txt,hg38_gnomad41_exome.txt,hg38_clinvar_20240416.txt
-    ///   --filter-db hg38_gnomad41_exome.txt --filter-db hg38_clinvar_20240416.txt
+    ///   --filter-db hg38_dbnsfp47a.txt,hg38_gnomad41_exome.txt,hg38_clinvar_20260606.txt
+    ///   --filter-db hg38_gnomad41_exome.txt --filter-db hg38_clinvar_20260606.txt
     #[arg(long = "filter-db", value_name = "DB", value_delimiter = ',', num_args = 0..)]
     filter_dbs: Vec<String>,
 
@@ -411,17 +450,19 @@ struct TableArgs {
     #[arg(long = "label", value_name = "LABEL", num_args = 0..)]
     labels: Vec<String>,
 
-    /// Output directory — one <sample>.annotated.tsv per input VCF
-    /// (for single input, omit to stream to stdout)
-    #[arg(short = 'o', long = "out-dir", value_name = "DIR")]
+    /// Output path. For a single input VCF, this is the output file (e.g. -o out.tsv).
+    /// For multiple inputs, this is a directory — one <sample>.annotated.tsv per VCF.
+    /// Omit to stream to stdout.
+    #[arg(short = 'o', long = "out-dir", value_name = "PATH")]
     out_dir: Option<PathBuf>,
 
     /// Number of parallel threads (0 = all available CPU cores)
     #[arg(short = 't', long, value_name = "N", default_value = "0")]
     threads: usize,
 
-    /// Append original VCF columns as named columns (ID, QUAL, FILTER, INFO, FORMAT, samples)
-    #[arg(long = "passthrough")]
+    /// Append original VCF columns as named columns (ID, QUAL, FILTER, INFO, FORMAT, samples) —
+    /// VarNova's equivalent of ANNOVAR's Otherinfo columns. On by default.
+    #[arg(long = "passthrough", default_value_t = true, action = clap::ArgAction::Set)]
     passthrough: bool,
 
     /// Directory containing self-contained .vnidx files (built with 'varnova convert').
@@ -429,12 +470,44 @@ struct TableArgs {
     /// RAM drops from 15+ GB to ~500 MB.
     #[arg(long = "cache-dir", value_name = "DIR")]
     cache_dir: Option<PathBuf>,
+
+    /// Analysis mode: germline (default) or somatic.
+    ///
+    /// germline: standard ACMG-oriented annotation, gnomAD used for BA1/PM2.
+    /// somatic:  parses tumor VAF, adds TUMOR_VAF + GERMLINE_FILTER + VICC_TIER columns,
+    ///           gnomAD used to flag likely-germline variants (AF > threshold).
+    #[arg(long = "mode", value_name = "MODE", default_value = "germline",
+          value_parser = ["germline", "somatic"])]
+    mode: String,
+
+    /// Tumor sample name or 0-based index in the VCF (somatic mode only).
+    /// For single-sample VCFs omit this flag — the only sample is used.
+    /// For tumor-normal VCFs specify the tumor column: --tumor-sample TUMOR or --tumor-sample 0
+    #[arg(long = "tumor-sample", value_name = "NAME_OR_IDX")]
+    tumor_sample: Option<String>,
+
+    /// gnomAD AF threshold above which a variant is flagged as likely germline (somatic mode).
+    /// Variants with popmax AF > threshold get GERMLINE_FILTER=GERMLINE_COMMON.
+    #[arg(long = "germline-af-threshold", value_name = "FLOAT", default_value = "0.001")]
+    germline_af_threshold: f32,
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+
+    // Auto-load MANE Select if available in standard locations
+    for candidate in &[
+        std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
+            .join("varnova_db/MANE.GRCh38.v1.3.summary.txt"),
+        std::path::PathBuf::from("/home/drprabudh/varnova_db/MANE.GRCh38.v1.3.summary.txt"),
+    ] {
+        if candidate.exists() {
+            load_mane_select(candidate);
+            break;
+        }
+    }
 
     // configure logger from -v flags
     let log_level = match cli.verbose {
@@ -699,8 +772,9 @@ fn run_table(args: TableArgs) -> Result<()> {
             let label = match &user_label {
                 // if user gave a label AND there's only one column → use it directly
                 Some(base) if specs.len() == 1 => base.clone(),
-                // if user gave a label AND multiple columns → prefix each with the label
-                Some(base) => format!("{base}_{col_name}"),
+                // if user gave a label AND multiple columns → use the DB's own column
+                // names as-is (e.g. dbNSFP's SIFT_score, Polyphen2_HDIV_score, ...)
+                Some(_) => col_name.clone(),
                 // no label override → use the column name from the DB header
                 None => col_name.clone(),
             };
@@ -709,6 +783,63 @@ fn run_table(args: TableArgs) -> Result<()> {
     }
 
     log::info!("all DBs loaded — now annotating {} sample(s)", n_samples);
+
+    // ── somatic mode setup ────────────────────────────────────────────────────
+    let somatic_mode = args.mode == "somatic";
+    let germline_af_threshold = args.germline_af_threshold;
+    let tumor_sample_arg = args.tumor_sample.clone();
+
+    // Find which filter DB is the population frequency source (gnomAD-like).
+    // Used in somatic mode to compute GERMLINE_FILTER.
+    // Detection: path contains "gnomad", "1000g", "topmed", or "alfa" (case-insensitive).
+    let gnomad_db_idx: Option<usize> = filter_paths.iter().position(|p| {
+        let name = p.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        name.contains("gnomad") || name.contains("gnomad")
+            || name.contains("1000g") || name.contains("topmed") || name.contains("alfa")
+    });
+    // Column offset in the flat db_values Vec where gnomAD's first column sits
+    let gnomad_col_offset: Option<usize> = gnomad_db_idx.map(|gi| {
+        col_specs[..gi].iter().map(|s| s.len()).sum()
+    });
+
+    // ── ACMG classification column detection (germline mode) ─────────────────
+    // ClinVar significance: score column (col 0) of the clinvar DB.
+    let clinvar_col_offset: Option<usize> = filter_paths.iter().position(|p| {
+        p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase().contains("clinvar")
+    }).map(|gi| col_specs[..gi].iter().map(|s| s.len()).sum());
+
+    // dbNSFP computational predictors: locate by column name within the dbNSFP DB block.
+    let dbnsfp_offsets: Option<[Option<usize>; 5]> = filter_paths.iter().position(|p| {
+        p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase().contains("dbnsfp")
+    }).map(|gi| {
+        let base: usize = col_specs[..gi].iter().map(|s| s.len()).sum();
+        let specs = &col_specs[gi];
+        let find = |name: &str| specs.iter().position(|(n, _)| n == name).map(|p| base + p);
+        [
+            find("SIFT_score"),
+            find("Polyphen2_HDIV_score"),
+            find("CADD_phred"),
+            find("REVEL_score"),
+            find("AlphaMissense_score"),
+        ]
+    });
+
+    if somatic_mode {
+        log::info!(
+            "mode: SOMATIC | germline-AF-threshold: {} | tumor sample: {}",
+            germline_af_threshold,
+            tumor_sample_arg.as_deref().unwrap_or("first")
+        );
+        if gnomad_db_idx.is_none() {
+            log::warn!(
+                "somatic mode: no gnomAD-like DB detected — GERMLINE_FILTER will always be '.'.\n\
+                 Add --filter-db gnomad41_exome.txt for germline contamination filtering."
+            );
+        }
+    }
 
     // ── build base header ─────────────────────────────────────────────────────
     let db_headers = all_col_labels.join("\t");
@@ -720,16 +851,35 @@ fn run_table(args: TableArgs) -> Result<()> {
         }
     } else { "" };
 
+    // Somatic mode appends three extra columns after phenotype
+    let somatic_header = if somatic_mode {
+        "\tTUMOR_VAF\tGERMLINE_FILTER\tVICC_TIER"
+    } else { "" };
+
+    // ACMG/AMP 2015 classification — on by default in germline mode
+    let acmg_header = if !somatic_mode {
+        "\tACMG_Classification\tACMG_Evidence"
+    } else { "" };
+
     let base_header = format!(
-        "Chr\tStart\tEnd\tRef\tAlt\tFunc.refGene\tGene.refGene\tGeneDetail.refGene\tExonicFunc.refGene\tAAChange.refGene\t{db_headers}{pheno_header}"
+        "Chr\tStart\tEnd\tRef\tAlt\tFunc.refGene\tGene.refGene\tGeneDetail.refGene\tExonicFunc.refGene\tAAChange.refGene\t{db_headers}{pheno_header}{somatic_header}{acmg_header}"
     );
     // passthrough header resolved per-VCF file (sample names differ); built in loop below
     let passthrough = args.passthrough;
 
     // ── output directory ─────────────────────────────────────────────────────
+    // If -o is a file path (has extension, or single input), use it directly.
+    // If -o is a directory path (no extension, or multiple inputs), create dir.
+    let out_is_file = args.out_dir.as_ref().map(|p| {
+        // treat as file if: single input AND path has an extension AND not an existing dir
+        n_samples == 1 && p.extension().is_some() && !p.is_dir()
+    }).unwrap_or(false);
+
     if let Some(ref d) = args.out_dir {
-        std::fs::create_dir_all(d)
-            .with_context(|| format!("cannot create output dir: {}", d.display()))?;
+        if !out_is_file {
+            std::fs::create_dir_all(d)
+                .with_context(|| format!("cannot create output dir: {}", d.display()))?;
+        }
     }
 
     // ── ANNOTATE EACH SAMPLE ─────────────────────────────────────────────────
@@ -744,8 +894,12 @@ fn run_table(args: TableArgs) -> Result<()> {
 
         // resolve output writer
         let mut writer: Box<dyn Write> = match &args.out_dir {
-            Some(dir) => {
-                let out_path = dir.join(format!("{sample}.annotated.tsv"));
+            Some(path) => {
+                let out_path = if out_is_file {
+                    path.clone()
+                } else {
+                    path.join(format!("{sample}.annotated.tsv"))
+                };
                 Box::new(BufWriter::new(
                     std::fs::File::create(&out_path)
                         .with_context(|| format!("cannot create: {}", out_path.display()))?,
@@ -757,7 +911,10 @@ fn run_table(args: TableArgs) -> Result<()> {
             }
         };
 
-        let mut vcf   = VcfReader::open(vcf_path)?;
+        let mut vcf = VcfReader::open(vcf_path)?;
+        if somatic_mode {
+            vcf.enable_vaf_parsing(tumor_sample_arg.as_deref());
+        }
 
         // build full header — base + optional passthrough columns (named from VCF #CHROM line)
         let full_header = if passthrough && !vcf.passthrough_headers.is_empty() {
@@ -813,26 +970,103 @@ fn run_table(args: TableArgs) -> Result<()> {
                 }
             } else { String::new() };
 
+            // ── somatic extra columns ─────────────────────────────────────────
+            let somatic_cols = if somatic_mode {
+                let vaf_str = variant.tumor_vaf
+                    .map(|v| format!("{:.4}", v))
+                    .unwrap_or_else(|| ".".to_string());
+
+                // GERMLINE_FILTER: classify variant using population AF from gnomAD-like DB
+                let germline_filter = gnomad_col_offset
+                    .and_then(|off| db_values.get(off))
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .map(|af| {
+                        if af >= germline_af_threshold * 10.0 {
+                            "GERMLINE_COMMON"   // strong evidence: AF > 10× threshold
+                        } else if af >= germline_af_threshold {
+                            "GERMLINE_RARE"     // caution: rare germline variant possible
+                        } else {
+                            "PASS"              // below threshold — not flagged as germline
+                        }
+                    })
+                    .unwrap_or(".");            // no gnomAD DB loaded or variant absent
+
+                // VICC_TIER: simplified somatic significance tier (AMP/ASCO/CAP 2017)
+                // Tier IV: germline contamination or likely artifact (low VAF)
+                // Tier III: coding somatic variant, no curated evidence
+                // Tier II/I: requires CIViC/COSMIC lookup — extended stack only
+                let vicc_tier = if germline_filter == "GERMLINE_COMMON" {
+                    "TIER_IV"
+                } else if variant.tumor_vaf.map_or(false, |v| v < 0.02) {
+                    "TIER_IV"   // VAF < 2% — likely sequencing artifact
+                } else {
+                    match anno.func {
+                        varnova_core::types::FuncClass::FrameshiftInsertion
+                        | varnova_core::types::FuncClass::FrameshiftDeletion
+                        | varnova_core::types::FuncClass::StopGain
+                        | varnova_core::types::FuncClass::StopLoss
+                        | varnova_core::types::FuncClass::StartLoss
+                        | varnova_core::types::FuncClass::NonsynonymousSNV
+                        | varnova_core::types::FuncClass::SplicingVariant => "TIER_III",
+                        _ => "TIER_IV",   // synonymous, intronic, intergenic — likely passenger
+                    }
+                };
+
+                format!("\t{vaf_str}\t{germline_filter}\t{vicc_tier}")
+            } else {
+                String::new()
+            };
+
+            // ── ACMG/AMP 2015 classification (germline mode, on by default) ───
+            let acmg_cols = if !somatic_mode {
+                let gnomad_af = gnomad_col_offset
+                    .and_then(|off| db_values.get(off))
+                    .and_then(|v| parse_first_score(v));
+                let clinvar_sig = clinvar_col_offset
+                    .and_then(|off| db_values.get(off))
+                    .map(|s| s.as_str())
+                    .filter(|s| *s != ".");
+                let (sift, polyphen, cadd, revel, alpha) = match &dbnsfp_offsets {
+                    Some(offs) => {
+                        let get = |o: &Option<usize>| o.and_then(|i| db_values.get(i))
+                            .and_then(|v| parse_first_score(v));
+                        (get(&offs[0]), get(&offs[1]), get(&offs[2]), get(&offs[3]), get(&offs[4]))
+                    }
+                    None => (None, None, None, None, None),
+                };
+
+                let result = classify_acmg(&anno, gnomad_af, clinvar_sig,
+                    sift, polyphen, cadd, revel, alpha);
+                let evidence = if result.criteria.is_empty() {
+                    ".".to_string()
+                } else {
+                    result.criteria.join(",")
+                };
+                format!("\t{}\t{}", result.classification.as_str(), evidence)
+            } else {
+                String::new()
+            };
+
             if passthrough && !passthrough_str.is_empty() {
                 writeln!(
                     writer,
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}{}{}{}\t{}",
                     anno.variant.chrom, anno.variant.start, anno.variant.end,
                     anno.variant.ref_al, anno.variant.alt_al,
                     anno.func_str, anno.gene, anno.gene_detail,
                     anno.exonic_func, anno.aa_change_full,
-                    db_values.join("\t"), pheno_cols,
+                    db_values.join("\t"), pheno_cols, somatic_cols, acmg_cols,
                     passthrough_str,
                 )?;
             } else {
                 writeln!(
                     writer,
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}{}{}{}",
                     anno.variant.chrom, anno.variant.start, anno.variant.end,
                     anno.variant.ref_al, anno.variant.alt_al,
                     anno.func_str, anno.gene, anno.gene_detail,
                     anno.exonic_func, anno.aa_change_full,
-                    db_values.join("\t"), pheno_cols,
+                    db_values.join("\t"), pheno_cols, somatic_cols, acmg_cols,
                 )?;
             }
 
@@ -842,8 +1076,12 @@ fn run_table(args: TableArgs) -> Result<()> {
             }
         }
 
-        log::info!("[{}/{}] done: {} variants → {}.annotated.tsv",
-            idx + 1, n_samples, count, sample);
+        let out_label = match &args.out_dir {
+            Some(p) if out_is_file => p.display().to_string(),
+            Some(p) => p.join(format!("{sample}.annotated.tsv")).display().to_string(),
+            None => "stdout".to_string(),
+        };
+        log::info!("[{}/{}] done: {} variants → {}", idx + 1, n_samples, count, out_label);
     }
 
     log::info!("all {} samples complete", n_samples);
@@ -982,7 +1220,7 @@ EXAMPLE:
   # Convert all DBs to ~/varnova_cache/
   varnova convert humandb/hg38_dbnsfp47a.txt     --out-dir ~/varnova_cache/
   varnova convert humandb/hg38_gnomad41_exome.txt --out-dir ~/varnova_cache/
-  varnova convert humandb/hg38_clinvar_20240416.txt --out-dir ~/varnova_cache/
+  varnova convert humandb/hg38_clinvar_20260606.txt --out-dir ~/varnova_cache/
 
   # Run with zero-RAM DB access
   varnova table -i sample.vcf \\
@@ -1104,7 +1342,7 @@ fn db_registry() -> Vec<(&'static str, &'static str, &'static str, bool)> {
         ("gnomad41_genome", "gnomAD v4.1 genome frequencies",  "gnomad41_genome",   false),
         ("gnomad40_exome",  "gnomAD v4.0 exome frequencies",   "gnomad40_exome",    false),
         // Clinical
-        ("clinvar",    "ClinVar clinical significance (latest)","clinvar_20240730",  false),
+        ("clinvar",    "ClinVar clinical significance (latest)","clinvar_20260606",  false),
         ("intervar",   "InterVar ACMG/AMP classification",      "intervar_20180118", false),
         // Variant IDs
         ("avsnp151",   "dbSNP 151 rsIDs (28 GB)",              "avsnp151",          false),
@@ -1114,9 +1352,22 @@ fn db_registry() -> Vec<(&'static str, &'static str, &'static str, bool)> {
         ("dbscsnv11",  "dbscSNV splicing scores",              "dbscsnv11",         false),
         ("revel",      "REVEL missense pathogenicity",         "revel",             false),
         ("mcap",       "M-CAP missense pathogenicity",         "mcap",              false),
-        // Somatic
+        // ── Somatic databases ─────────────────────────────────────────────────
+        // COSMIC: recurrent somatic mutations (academic use free; commercial license required)
         ("cosmic84_coding",  "COSMIC v84 coding mutations",    "cosmic84_coding",   false),
-        ("cosmic100", "COSMIC v100 genome mutations (5 GB)", "Cosmic_GenomeScreensMutant_v100", false),
+        ("cosmic100", "COSMIC v100 genome mutations (~5 GB)", "Cosmic_GenomeScreensMutant_v100", false),
+        // ClinVar Somatic: NCBI oncogenicity classifications (Oncogenic/Likely Oncogenic/VUS)
+        // Download: https://ftp.ncbi.nlm.nih.gov/pub/clinvar/vcf_GRCh38/clinvar_somatic*.vcf.gz
+        ("clinvar_somatic", "ClinVar somatic oncogenicity calls", "clinvar_somatic_20260606", false),
+        // CIViC: Clinical Interpretation of Variants in Cancer (free, CC0)
+        // Download: https://civicdb.org/releases — nightly-ClinicalEvidenceSummaries.tsv
+        ("civic", "CIViC somatic clinical evidence (free, CC0)", "civic_evidence", false),
+        // Cancer hotspots: recurrently mutated positions across 10K+ tumors
+        // Download: https://www.cancerhotspots.org/#/download
+        ("cancer_hotspots", "3D cancer hotspot positions (MSK/Chang 2018)", "cancer_hotspots_v2", false),
+        // Cancer Gene Census: COSMIC Tier 1 cancer driver genes
+        // Download: https://cancer.sanger.ac.uk/census (free academic)
+        ("cancer_gene_census", "COSMIC Cancer Gene Census driver genes", "cancer_gene_census", false),
     ]
 }
 
@@ -1263,11 +1514,11 @@ fn run_examples() {
         "  gnomAD v4.1 exome frequencies:\n",
         "    varnova filter -i patient.vcf -d humandb/hg38_gnomad41_exome.txt -l gnomAD_AF\n\n",
         "  ClinVar significance:\n",
-        "    varnova filter -i patient.vcf -d humandb/hg38_clinvar_20240730.txt -l ClinVar\n\n",
+        "    varnova filter -i patient.vcf -d humandb/hg38_clinvar_20260606.txt -l ClinVar\n\n",
         "  dbSNP rsIDs:\n",
         "    varnova filter -i patient.vcf -d humandb/hg38_avsnp151.txt -l rsID\n\n",
         "  Keep only ClinVar-matched variants:\n",
-        "    varnova filter -i patient.vcf -d humandb/hg38_clinvar_20240730.txt -l ClinVar \\\n",
+        "    varnova filter -i patient.vcf -d humandb/hg38_clinvar_20260606.txt -l ClinVar \\\n",
         "      | awk -F'\\t' '$7==\"YES\"' > hits.tsv\n\n",
 
         "FULL PIPELINE (TABLE)\n",
@@ -1276,14 +1527,14 @@ fn run_examples() {
         "    varnova table -i patient.vcf \\\n",
         "      --gene-db   humandb/hg38_refGene.txt \\\n",
         "      --filter-db humandb/hg38_gnomad41_exome.txt \\\n",
-        "      --filter-db humandb/hg38_clinvar_20240730.txt \\\n",
+        "      --filter-db humandb/hg38_clinvar_20260606.txt \\\n",
         "      --label gnomAD_AF --label ClinVar \\\n",
         "      -o annotated.tsv -v\n\n",
         "  Somatic: gene + gnomAD + ClinVar + COSMIC + dbNSFP\n",
         "    varnova table -i tumor.vcf \\\n",
         "      --gene-db   humandb/hg38_refGene.txt \\\n",
         "      --filter-db humandb/hg38_gnomad41_exome.txt \\\n",
-        "      --filter-db humandb/hg38_clinvar_20240730.txt \\\n",
+        "      --filter-db humandb/hg38_clinvar_20260606.txt \\\n",
         "      --filter-db humandb/hg38_Cosmic_GenomeScreensMutant_v100.txt \\\n",
         "      --filter-db humandb/hg38_dbnsfp47a.txt \\\n",
         "      --label gnomAD_AF --label ClinVar --label COSMIC --label dbNSFP \\\n",
@@ -1292,7 +1543,7 @@ fn run_examples() {
         "    varnova table -i trio.vcf \\\n",
         "      --gene-db   humandb/hg38_refGene.txt \\\n",
         "      --filter-db humandb/hg38_gnomad41_genome.txt \\\n",
-        "      --filter-db humandb/hg38_clinvar_20240730.txt \\\n",
+        "      --filter-db humandb/hg38_clinvar_20260606.txt \\\n",
         "      --filter-db humandb/hg38_intervar_20180118.txt \\\n",
         "      --label gnomAD_genome_AF --label ClinVar --label InterVar \\\n",
         "      -o rare.tsv -v\n\n",

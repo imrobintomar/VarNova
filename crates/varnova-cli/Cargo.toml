@@ -1,7 +1,11 @@
 [package]
-name    = "varnova"
-version = "0.1.0"
-edition = "2021"
+name        = "varnova"
+version     = "0.1.0"
+edition     = "2021"
+# edition 2026 is not yet released — keeping 2021
+authors     = ["Robin Kumar <itsrobintomar@gmail.com> (https://orcid.org/0009-0002-9084-2019)"]
+description = "High-performance genomic variant annotation tool"
+license     = "MIT"
 
 [[bin]]
 name = "varnova"
@@ -16,3 +20,5 @@ clap         = { workspace = true }
 rayon        = { workspace = true }
 log          = { workspace = true }
 env_logger   = { workspace = true }
+toml         = { workspace = true }
+serde        = { workspace = true }

@@ -18,14 +18,49 @@ struct TxAnno {
 
 // ── Public entry point ────────────────────────────────────────────────────────
 
+/// MANE Select transcript IDs loaded from NCBI MANE list.
+/// When loaded, MANE Select transcripts get highest priority (score 0).
+static MANE_SELECT: std::sync::OnceLock<std::collections::HashSet<String>> =
+    std::sync::OnceLock::new();
+
+/// Load MANE Select transcript list from file.
+/// Called once at startup when the file exists.
+pub fn load_mane_select(path: &std::path::Path) {
+    if !path.exists() { return; }
+    let mut set = std::collections::HashSet::new();
+    if let Ok(f) = std::fs::File::open(path) {
+        use std::io::BufRead;
+        let mut header = true;
+        for line in std::io::BufReader::new(f).lines().flatten() {
+            if header { header = false; continue; }
+            // Format: Ensembl_Gene\tHGNC\tSymbol\tNCBI_Gene\tRefSeq_nuc\tRefSeq_prot\tEnsembl_nuc\tMANE_status
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() >= 8 && cols[7].contains("MANE Select") {
+                if let Some(nm) = cols.get(4) {
+                    // Strip version: NM_007294.4 → NM_007294
+                    let base = nm.split('.').next().unwrap_or(nm);
+                    set.insert(base.to_string());
+                }
+            }
+        }
+    }
+    log::info!("MANE Select: {} canonical transcripts loaded", set.len());
+    let _ = MANE_SELECT.set(set);
+}
+
 /// Transcript priority for canonical selection (lower = higher priority).
-/// NM_ (RefSeq curated) > XM_ (predicted coding) > NR_ > XR_
+/// MANE Select > NM_ (RefSeq curated) > XM_ (predicted coding) > NR_ > XR_
 fn tx_priority(name: &str) -> u8 {
     let base = name.split('#').next().unwrap_or(name);
-    if base.starts_with("NM_")      { 0 }
-    else if base.starts_with("XM_") { 1 }
-    else if base.starts_with("NR_") { 2 }
-    else                            { 3 }
+    let nm_base = base.split('.').next().unwrap_or(base);
+    // Check MANE Select first
+    if let Some(mane) = MANE_SELECT.get() {
+        if mane.contains(nm_base) { return 0; } // MANE Select — highest priority
+    }
+    if base.starts_with("NM_")      { 1 }
+    else if base.starts_with("XM_") { 2 }
+    else if base.starts_with("NR_") { 3 }
+    else                            { 4 }
 }
 
 pub fn annotate_gene(
@@ -360,7 +395,7 @@ mod tests {
     fn snv(chrom: &str, pos: u32, ref_al: &str, alt_al: &str) -> Variant {
         Variant { chrom: chrom.to_string(), start: pos, end: pos,
                   ref_al: ref_al.to_string(), alt_al: alt_al.to_string(),
-                  info: None, vcf_original: None }
+                  info: None, tumor_vaf: None, vcf_original: None }
     }
 
     #[test]

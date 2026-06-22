@@ -18,8 +18,8 @@ export PATH="$HOME/bin:$PATH"
 # ── Paths ─────────────────────────────────────────────────────────────────────
 
 INPUT_VCF="/media/drprabudh/m3/varnova/testVCF/SRR36790057.vcf"
-DB="/media/drprabudh/m1/annovar/hg38_humandb"
-ANNOVAR_DIR="/media/drprabudh/m1/annovar"
+DB="/media/drprabudh/m1/annovar2025/annovar/humandb"
+ANNOVAR_DIR="/media/drprabudh/m1/annovar2025/annovar"
 SNPEFF_JAR="/media/drprabudh/m1/annovar/snpEff/snpEff.jar"
 VNIDX_CACHE="/home/drprabudh/varnova_db"
 SNPSIFT_JAR="/media/drprabudh/m1/annovar/snpEff/SnpSift.jar"
@@ -173,7 +173,7 @@ run_timed "VarNova_full" "$OUT_DIR/varnova_full.log" \
         -i "$INPUT_VCF" \
         --gene-db   "$DB/hg38_refGene.txt" \
         --filter-db "$DB/hg38_gnomad41_exome.txt" \
-        --filter-db "$DB/hg38_clinvar_20240416.txt" \
+        --filter-db "$DB/hg38_clinvar_20260606.txt" \
         --filter-db "$DB/hg38_avsnp151.txt" \
         --label gnomAD --label ClinVar --label rsID \
         --cache-dir "$VNIDX_CACHE" \
@@ -191,7 +191,7 @@ run_timed "ANNOVAR_full" "$OUT_DIR/annovar_full.out" \
         -buildver hg38 \
         -out "$OUT_DIR/annovar_full" \
         -remove \
-        -protocol refGene,gnomad41_exome,clinvar_20240416,avsnp151 \
+        -protocol refGene,gnomad41_exome,clinvar_20260606,avsnp151 \
         -operation g,f,f,f \
         -vcfinput -nastring .
 

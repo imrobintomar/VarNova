@@ -11,7 +11,7 @@ export PATH="$HOME/bin:$PATH"
 
 VCF_DIR="/media/drprabudh/m3/varnova/testVCF"
 OUT_DIR="/media/drprabudh/m3/varnova/results"
-DB="/media/drprabudh/m1/annovar/hg38_humandb"
+DB="/media/drprabudh/m1/annovar2025/annovar/humandb"
 THREADS=48
 
 mkdir -p "$OUT_DIR"
@@ -24,18 +24,16 @@ varnova table \
     $(for vcf in "$VCF_DIR"/*.vcf; do echo "-i $vcf"; done) \
     --gene-db   "$DB/hg38_refGene.txt"           \
     --filter-db "$DB/hg38_dbnsfp47a.txt"         \
-    --filter-db "$DB/hg38_clinvar_20240416.txt"  \
+    --filter-db "$DB/hg38_clinvar_20260606.txt"  \
     --filter-db "$DB/hg38_gnomad41_exome.txt"    \
     --filter-db "$DB/hg38_gnomad41_genome.txt"   \
-    --filter-db "$DB/hg38_avsnp150.txt"          \
-    --filter-db "$DB/hg38_cosmic84_coding.txt"   \
+    --filter-db "$DB/hg38_avsnp151.txt"          \
     --filter-db "$DB/hg38_exac03.txt"            \
     --label dbNSFP47a                            \
     --label ClinVar                              \
     --label gnomAD41_exome                       \
     --label gnomAD41_genome                      \
-    --label avsnp150                             \
-    --label COSMIC84                             \
+    --label avsnp151                             \
     --label ExAC03                               \
     --out-dir "$OUT_DIR"                         \
     -t $THREADS                                  \

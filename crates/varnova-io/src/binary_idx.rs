@@ -339,8 +339,9 @@ fn parse_col_section(data: &[u8]) -> Vec<String> {
 /// At runtime VarNova reads only the .vnidx — the .txt is never touched.
 pub fn build_from_txt(txt_path: &Path, idx_path: &Path, out_path: &Path) -> Result<()> {
     // ── 1. read .idx to get bin_size and bin ranges ───────────────────────────
-    let mut bin_size = 1000u32;
-    // (chrom, bin) → (file_offset_start, file_offset_end)
+    let mut annovar_bin_size = 1000u32;
+    let mut bin_size         = 1000u32;
+    // (chrom, annovar_bin) → (file_offset_start, file_offset_end)
     let mut bin_ranges: Vec<(String, u32, u64, u64)> = Vec::new();
 
     {
@@ -350,7 +351,19 @@ pub fn build_from_txt(txt_path: &Path, idx_path: &Path, out_path: &Path) -> Resu
             let line = line?;
             if line.starts_with("#BIN") {
                 if let Some(s) = line.split_whitespace().nth(1) {
-                    bin_size = s.parse().unwrap_or(1000);
+                    let raw: u32 = s.parse().unwrap_or(1000);
+                    annovar_bin_size = raw;
+                    // Floor bin_size so dense DBs (avsnp151 bin=100, 28M entries)
+                    // don't produce an index larger than the L3 cache.
+                    bin_size = raw.max(10_000);
+                    if bin_size != raw {
+                        log::info!(
+                            "bin_size adjusted {} → {} (dense DB optimisation: \
+                             original would produce {}M index entries)",
+                            raw, bin_size,
+                            (3_000_000_000u64 / raw as u64) / 1_000_000
+                        );
+                    }
                 }
                 continue;
             }
@@ -365,6 +378,36 @@ pub fn build_from_txt(txt_path: &Path, idx_path: &Path, out_path: &Path) -> Resu
         }
     }
     bin_ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+
+    // ── Merge many fine-grained ANNOVAR bins into coarser VarNova bins ────────
+    // When bin_size > annovar_bin_size (e.g. avsnp151: 10,000 vs 100), each
+    // VarNova bin covers `ratio` ANNOVAR bins.  We merge their file byte ranges
+    // so the index has entries × (1/ratio) the original count, fitting in L3.
+    if bin_size > annovar_bin_size && annovar_bin_size > 0 {
+        let ratio = bin_size / annovar_bin_size;
+        let mut merged: Vec<(String, u32, u64, u64)> = Vec::with_capacity(
+            bin_ranges.len() / ratio as usize + 1
+        );
+        for (chrom, annovar_pos, file_start, file_end) in bin_ranges {
+            // annovar_pos is a genomic position rounded to annovar_bin_size.
+            // Round down to the VarNova bin boundary so consecutive ANNOVAR bins
+            // that fall in the same VarNova bin get merged into one index entry.
+            let varnova_bin = (annovar_pos / bin_size) * bin_size;
+            if let Some(last) = merged.last_mut() {
+                if last.0 == chrom && last.1 == varnova_bin {
+                    // extend existing merged entry's file byte range
+                    last.3 = last.3.max(file_end);
+                    continue;
+                }
+            }
+            merged.push((chrom, varnova_bin, file_start, file_end));
+        }
+        log::info!(
+            "merged ANNOVAR bins (size={}) → {} VarNova bins (size={})",
+            annovar_bin_size, merged.len(), bin_size
+        );
+        bin_ranges = merged;
+    }
 
     // ── 2. read column headers from .txt ─────────────────────────────────────
     let headers = {
