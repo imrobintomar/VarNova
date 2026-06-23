@@ -100,6 +100,19 @@ def parse_aachange_set(field):
     return out
 
 
+def parse_gene_set(field):
+    """Gene.refGene: ANNOVAR joins genuinely distinct overlapping/flanking
+    genes with ';' (e.g. "MIR200A;MIR200B"), VarNova joins them with ','
+    (e.g. "MIR200A,MIR200B") — same convention ANNOVAR itself also uses for
+    multi-gene readthrough names within one entry (e.g. "PMF1,PMF1-BGLAP").
+    Comparing the raw string spuriously fails on this separator difference
+    alone even when the gene set is identical, so split on both delimiters
+    and compare as sets."""
+    if not field or field in (".", "NONE"):
+        return set()
+    return {g for g in re.split(r"[,;]", field) if g}
+
+
 def compare_aachange(varnova_rows, annovar_rows, report):
     report.append("")
     n = min(len(varnova_rows), len(annovar_rows))
@@ -198,7 +211,11 @@ def compare_annovar(varnova_rows, annovar_rows, report):
 
         for c in columns:
             vv, av = v.get(c, "."), a.get(c, ".")
-            if vv == av:
+            if c == "Gene.refGene":
+                is_match = parse_gene_set(vv) == parse_gene_set(av)
+            else:
+                is_match = vv == av
+            if is_match:
                 matches[c] += 1
             elif len(mismatches[c]) < 50:
                 mismatches[c].append(

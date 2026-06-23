@@ -49,33 +49,61 @@
 
 ---
 
-## Benchmark
+## Benchmark (V1 — 2026-06-23)
 
 | Parameter | Value |
 |-----------|-------|
-| Machine | 48-core CPU, 62 GB RAM, NVMe + 7.3 TB HDD |
-| Input | 89,052 variants (GATK HaplotypeCaller, exome, hg38) |
-| Filter DBs | gnomAD 4.1 exome + ClinVar 2024 + dbSNP 151 (`.vnidx` on NVMe) |
+| Machine | 48-core CPU, 62 GB RAM |
+| Input | 89,052 variants (GATK HaplotypeCaller, exome, hg38); 90,188 after multi-allelic expansion |
+| Filter DBs | gnomAD 4.1 exome + ClinVar 2026-06-06 + avsnp151 (`.vnidx` cache) |
+| Tools compared | ANNOVAR (table_annovar.pl), Ensembl VEP 115.2 (`--fork 48`), SnpEff 5.2a + SnpSift |
 
-### Tier 1 - Gene Annotation Only
+### Tier 1 — Gene Annotation Only
 
 | Tool | Wall Time | Speed | vs VarNova |
 |------|-----------|-------|-----------|
-| **VarNova** | **0.8 s** | **111,315 v/s** |  |
-| ANNOVAR 2020 | 7.3 s | 12,198 v/s | 9.1× slower |
-| SnpEff 5.2a | 53.6 s | 1,661 v/s | 67× slower |
-| VEP 115.2 | 69.5 s | 1,281 v/s | 87× slower |
+| **VarNova** | **0.9 s** | **98,946 v/s** | — |
+| ANNOVAR | 8.4 s | 10,601 v/s | 9.3× slower |
+| VEP | 43.6 s | 2,042 v/s | 48.5× slower |
+| SnpEff | 68.2 s | 1,305 v/s | 75.8× slower |
 
-### Tier 2 — Full Pipeline
+### Tier 2 — Full Pipeline (gene + gnomAD + ClinVar + avsnp151)
 
 | Tool | Wall Time | Speed | Output | vs VarNova |
 |------|-----------|-------|--------|-----------|
-| **VarNova** | **18.9 s** | **4,711 v/s** | **90,188** | - |
-| ANNOVAR 2020 | 263.8 s | 337 v/s | 90,188 | **14× slower** |
-| VEP 115.2 | 202.4 s | 439 v/s | 89,052 | **10.7× slower** |
-| SnpEff 5.2a | 1,619 s | 54 v/s | - | **86× slower** |
+| **VarNova** | **2.1 s** | **42,405 v/s** | 90,188 | — |
+| ANNOVAR | 182.0 s | 489 v/s | 90,188 | **86.7× slower** |
+| VEP | 43.7 s | 2,037 v/s | 89,052 | **20.8× slower** |
+| SnpEff + SnpSift | 164.9 s | 540 v/s | 712,416¹ | **78.5× slower** |
 
-> VarNova and ANNOVAR produce identical output variant counts (90,188).
+¹ SnpSift's `annotate` step expands rows per overlapping database record; not directly comparable to the other tools' 1-row-per-variant output.
+
+> VarNova and ANNOVAR produce identical output variant counts (90,188) — the canonical multi-allelic-expansion count for this input.
+
+### Accuracy (vs ANNOVAR, pairwise reference — not ground truth; see `benchmark/accuracy/majority_vote.py` for a 3-tool disagreement-triage comparison that doesn't privilege either tool)
+
+| Column | Concordance |
+|--------|-------------|
+| Func.refGene | 99.617% |
+| Gene.refGene | 98.409% |
+| ExonicFunc.refGene | 99.658% |
+| AAChange.refGene (transcript + cDNA change) | 98.554% |
+
+Accuracy gate (≥99% on gated columns): **PASSED**.
+
+### Scalability (VarNova full pipeline, 100k-variant GIAB HG002 subset)
+
+| Threads | Wall Time | Variants/sec | Speedup | Efficiency |
+|---------|-----------|--------------|---------|------------|
+| 1 | 14.62 s | 6,839 | 1.00× | 100.0% |
+| 2 | 8.03 s | 12,453 | 1.82× | 91.0% |
+| 4 | 4.38 s | 22,831 | 3.33× | 83.2% |
+| 8 | 2.72 s | 36,764 | 5.37× | 67.1% |
+| 16 | 1.85 s | 54,054 | 7.90× | 49.3% |
+| 32 | 1.47 s | 68,027 | 9.94× | 31.0% |
+| 48 | 1.41 s | 70,921 | 10.36× | 21.5% |
+
+Real multi-core scaling — wall time keeps falling as threads increase (diminishing returns past ~16 threads is expected for a fixed-size 100k-variant batch, not a regression).
 
 ---
 

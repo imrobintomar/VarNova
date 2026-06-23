@@ -925,161 +925,53 @@ fn run_table(args: TableArgs) -> Result<()> {
         writeln!(writer, "{full_header}")?;
 
         let mut count = 0usize;
-
-        while let Some(variant) = vcf.next_variant()? {
-            let anno = annotate_gene_thresh(&variant, &index, mrna_db.as_ref(), args.splicing_threshold);
-
-            // parallel when all DBs are in RAM (HashMap) — no disk contention
-            // sequential when any DB reads from disk — block cache reduces seeks
-            let all_in_memory = dbs.iter().all(|db| db.is_in_memory());
-
-            let db_values: Vec<String> = if all_in_memory {
-                dbs.par_iter()
-                    .zip(col_specs.par_iter())
-                    .flat_map(|(db, specs)| {
-                        let idxs: Vec<usize> = specs.iter().map(|&(_, i)| i).collect();
-                        annotate_filter(&variant, db, &idxs).values
-                    })
-                    .collect()
-            } else {
-                dbs.iter()
-                    .zip(col_specs.iter())
-                    .flat_map(|(db, specs)| {
-                        let idxs: Vec<usize> = specs.iter().map(|&(_, i)| i).collect();
-                        annotate_filter(&variant, db, &idxs).values
-                    })
-                    .collect()
-            };
-
-            // build row — append passthrough VCF fields if requested
-            let passthrough_str = if passthrough {
-                variant.vcf_original.as_deref().unwrap_or(".")
-            } else {
-                ""
-            };
-
-            // phenotype columns — appended automatically when DB is loaded
-            let pheno_cols = if let Some(ref pdb) = phenotype_db {
-                let c = gene_disease_columns(Some(pdb), &anno.gene);
-                if has_phenotype {
-                    let score = phenotype_score(pdb, &anno.gene, &patient_terms);
-                    format!("\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3}",
-                            c[0],c[1],c[2],c[3],c[4],c[5],c[6], score)
-                } else {
-                    format!("\t{}\t{}\t{}\t{}\t{}\t{}\t{}", c[0],c[1],c[2],c[3],c[4],c[5],c[6])
+        // Batch the VCF read and parallelize ACROSS VARIANTS instead of across
+        // the (small, fixed) filter-DB list. The old per-variant par_iter()
+        // over `dbs` only ever fanned out to num_filter_dbs threads (3 in a
+        // typical config) — extra rayon threads beyond that just added
+        // scheduling overhead without finding more real parallel work
+        // (root-caused this session via phase-timestamped diagnostic runs:
+        // CPU time ballooned 16s→525s while wall time got *worse* at 48
+        // threads). Each variant's own gene+filter-DB+pheno+ACMG work is now
+        // fully sequential within its own rayon task; the parallelism comes
+        // from running thousands of those tasks concurrently instead. Order
+        // is preserved because `par_iter().map().collect()` on a Vec is an
+        // indexed (order-preserving) collect, not first-come-first-served.
+        const BATCH_SIZE: usize = 50_000;
+        let mut batch: Vec<varnova_core::types::Variant> = Vec::with_capacity(BATCH_SIZE);
+        loop {
+            batch.clear();
+            while batch.len() < BATCH_SIZE {
+                match vcf.next_variant()? {
+                    Some(v) => batch.push(v),
+                    None => break,
                 }
-            } else { String::new() };
+            }
+            if batch.is_empty() {
+                break;
+            }
+            let batch_len = batch.len();
 
-            // ── somatic extra columns ─────────────────────────────────────────
-            let somatic_cols = if somatic_mode {
-                let vaf_str = variant.tumor_vaf
-                    .map(|v| format!("{:.4}", v))
-                    .unwrap_or_else(|| ".".to_string());
+            let lines: Vec<String> = batch.par_iter().map(|variant| {
+                annotate_one_variant(
+                    variant, &index, mrna_db.as_ref(), args.splicing_threshold,
+                    &dbs, &col_specs, phenotype_db.as_ref(), has_phenotype, &patient_terms,
+                    passthrough, somatic_mode, gnomad_col_offset, germline_af_threshold,
+                    clinvar_col_offset, &dbnsfp_offsets,
+                )
+            }).collect();
 
-                // GERMLINE_FILTER: classify variant using population AF from gnomAD-like DB
-                let germline_filter = gnomad_col_offset
-                    .and_then(|off| db_values.get(off))
-                    .and_then(|v| v.parse::<f32>().ok())
-                    .map(|af| {
-                        if af >= germline_af_threshold * 10.0 {
-                            "GERMLINE_COMMON"   // strong evidence: AF > 10× threshold
-                        } else if af >= germline_af_threshold {
-                            "GERMLINE_RARE"     // caution: rare germline variant possible
-                        } else {
-                            "PASS"              // below threshold — not flagged as germline
-                        }
-                    })
-                    .unwrap_or(".");            // no gnomAD DB loaded or variant absent
-
-                // VICC_TIER: simplified somatic significance tier (AMP/ASCO/CAP 2017)
-                // Tier IV: germline contamination or likely artifact (low VAF)
-                // Tier III: coding somatic variant, no curated evidence
-                // Tier II/I: requires CIViC/COSMIC lookup — extended stack only
-                let vicc_tier = if germline_filter == "GERMLINE_COMMON" {
-                    "TIER_IV"
-                } else if variant.tumor_vaf.map_or(false, |v| v < 0.02) {
-                    "TIER_IV"   // VAF < 2% — likely sequencing artifact
-                } else {
-                    match anno.func {
-                        varnova_core::types::FuncClass::FrameshiftInsertion
-                        | varnova_core::types::FuncClass::FrameshiftDeletion
-                        | varnova_core::types::FuncClass::StopGain
-                        | varnova_core::types::FuncClass::StopLoss
-                        | varnova_core::types::FuncClass::StartLoss
-                        | varnova_core::types::FuncClass::NonsynonymousSNV
-                        | varnova_core::types::FuncClass::NonframeshiftInsertion
-                        | varnova_core::types::FuncClass::NonframeshiftDeletion
-                        | varnova_core::types::FuncClass::NonframeshiftBlockSubstitution
-                        | varnova_core::types::FuncClass::SplicingVariant => "TIER_III",
-                        _ => "TIER_IV",   // synonymous, intronic, intergenic — likely passenger
-                    }
-                };
-
-                format!("\t{vaf_str}\t{germline_filter}\t{vicc_tier}")
-            } else {
-                String::new()
-            };
-
-            // ── ACMG/AMP 2015 classification (germline mode, on by default) ───
-            let acmg_cols = if !somatic_mode {
-                let gnomad_af = gnomad_col_offset
-                    .and_then(|off| db_values.get(off))
-                    .and_then(|v| parse_first_score(v));
-                let gnomad_loaded = gnomad_col_offset.is_some();
-                let clinvar_sig = clinvar_col_offset
-                    .and_then(|off| db_values.get(off))
-                    .map(|s| s.as_str())
-                    .filter(|s| *s != ".");
-                let (sift, polyphen, cadd, revel, alpha) = match &dbnsfp_offsets {
-                    Some(offs) => {
-                        let get = |o: &Option<usize>| o.and_then(|i| db_values.get(i))
-                            .and_then(|v| parse_first_score(v));
-                        (get(&offs[0]), get(&offs[1]), get(&offs[2]), get(&offs[3]), get(&offs[4]))
-                    }
-                    None => (None, None, None, None, None),
-                };
-
-                let result = classify_acmg(&anno, gnomad_af, gnomad_loaded, clinvar_sig,
-                    sift, polyphen, cadd, revel, alpha);
-                let evidence = if result.criteria.is_empty() {
-                    ".".to_string()
-                } else {
-                    result.criteria.join(",")
-                };
-                format!("\t{}\t{}", result.classification.as_str(), evidence)
-            } else {
-                String::new()
-            };
-
-            if passthrough && !passthrough_str.is_empty() {
-                writeln!(
-                    writer,
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}{}{}{}\t{}",
-                    anno.variant.chrom, anno.variant.start, anno.variant.end,
-                    anno.variant.ref_al, anno.variant.alt_al,
-                    anno.func_str, anno.gene, anno.gene_detail,
-                    anno.exonic_func, anno.aa_change_full,
-                    db_values.join("\t"), pheno_cols, somatic_cols, acmg_cols,
-                    passthrough_str,
-                )?;
-            } else {
-                writeln!(
-                    writer,
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}{}{}{}",
-                    anno.variant.chrom, anno.variant.start, anno.variant.end,
-                    anno.variant.ref_al, anno.variant.alt_al,
-                    anno.func_str, anno.gene, anno.gene_detail,
-                    anno.exonic_func, anno.aa_change_full,
-                    db_values.join("\t"), pheno_cols, somatic_cols, acmg_cols,
-                )?;
+            for line in &lines {
+                writeln!(writer, "{line}")?;
             }
 
-            count += 1;
-            if count % 100_000 == 0 {
-                log::info!("  [{}/{}] {} variants processed...", idx + 1, n_samples, count);
+            count += batch_len;
+            log::info!("  [{}/{}] {} variants processed...", idx + 1, n_samples, count);
+
+            if batch_len < BATCH_SIZE {
+                break; // EOF reached mid-batch
             }
         }
-
         let out_label = match &args.out_dir {
             Some(p) if out_is_file => p.display().to_string(),
             Some(p) => p.join(format!("{sample}.annotated.tsv")).display().to_string(),
@@ -1090,6 +982,161 @@ fn run_table(args: TableArgs) -> Result<()> {
 
     log::info!("all {} samples complete", n_samples);
     Ok(())
+}
+
+/// Annotate a single variant end-to-end (gene + filter-DBs + phenotype +
+/// somatic/ACMG columns) and return the formatted output line, with no
+/// trailing newline. Pulled out of `run_table`'s loop so it can run as one
+/// rayon task per variant — see the batching loop above for why.
+#[allow(clippy::too_many_arguments)]
+fn annotate_one_variant(
+    variant: &varnova_core::types::Variant,
+    index: &varnova_core::GenomeIndex,
+    mrna_db: Option<&MrnaDb>,
+    splicing_threshold: u32,
+    dbs: &[DbLookup],
+    col_specs: &[Vec<(String, usize)>],
+    phenotype_db: Option<&PhenotypeDb>,
+    has_phenotype: bool,
+    patient_terms: &[String],
+    passthrough: bool,
+    somatic_mode: bool,
+    gnomad_col_offset: Option<usize>,
+    germline_af_threshold: f32,
+    clinvar_col_offset: Option<usize>,
+    dbnsfp_offsets: &Option<[Option<usize>; 5]>,
+) -> String {
+    let anno = annotate_gene_thresh(variant, index, mrna_db, splicing_threshold);
+
+    // Sequential across the (small, fixed) filter-DB list — parallelism now
+    // comes from the outer per-variant rayon fan-out instead.
+    let db_values: Vec<String> = dbs.iter()
+        .zip(col_specs.iter())
+        .flat_map(|(db, specs)| {
+            let idxs: Vec<usize> = specs.iter().map(|&(_, i)| i).collect();
+            annotate_filter(variant, db, &idxs).values
+        })
+        .collect();
+
+    let passthrough_str = if passthrough {
+        variant.vcf_original.as_deref().unwrap_or(".")
+    } else {
+        ""
+    };
+
+    // phenotype columns — appended automatically when DB is loaded
+    let pheno_cols = if let Some(pdb) = phenotype_db {
+        let c = gene_disease_columns(Some(pdb), &anno.gene);
+        if has_phenotype {
+            let score = phenotype_score(pdb, &anno.gene, patient_terms);
+            format!("\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3}",
+                    c[0],c[1],c[2],c[3],c[4],c[5],c[6], score)
+        } else {
+            format!("\t{}\t{}\t{}\t{}\t{}\t{}\t{}", c[0],c[1],c[2],c[3],c[4],c[5],c[6])
+        }
+    } else { String::new() };
+
+    // ── somatic extra columns ─────────────────────────────────────────
+    let somatic_cols = if somatic_mode {
+        let vaf_str = variant.tumor_vaf
+            .map(|v| format!("{:.4}", v))
+            .unwrap_or_else(|| ".".to_string());
+
+        // GERMLINE_FILTER: classify variant using population AF from gnomAD-like DB
+        let germline_filter = gnomad_col_offset
+            .and_then(|off| db_values.get(off))
+            .and_then(|v| v.parse::<f32>().ok())
+            .map(|af| {
+                if af >= germline_af_threshold * 10.0 {
+                    "GERMLINE_COMMON"   // strong evidence: AF > 10× threshold
+                } else if af >= germline_af_threshold {
+                    "GERMLINE_RARE"     // caution: rare germline variant possible
+                } else {
+                    "PASS"              // below threshold — not flagged as germline
+                }
+            })
+            .unwrap_or(".");            // no gnomAD DB loaded or variant absent
+
+        // VICC_TIER: simplified somatic significance tier (AMP/ASCO/CAP 2017)
+        // Tier IV: germline contamination or likely artifact (low VAF)
+        // Tier III: coding somatic variant, no curated evidence
+        // Tier II/I: requires CIViC/COSMIC lookup — extended stack only
+        let vicc_tier = if germline_filter == "GERMLINE_COMMON" {
+            "TIER_IV"
+        } else if variant.tumor_vaf.map_or(false, |v| v < 0.02) {
+            "TIER_IV"   // VAF < 2% — likely sequencing artifact
+        } else {
+            match anno.func {
+                varnova_core::types::FuncClass::FrameshiftInsertion
+                | varnova_core::types::FuncClass::FrameshiftDeletion
+                | varnova_core::types::FuncClass::StopGain
+                | varnova_core::types::FuncClass::StopLoss
+                | varnova_core::types::FuncClass::StartLoss
+                | varnova_core::types::FuncClass::NonsynonymousSNV
+                | varnova_core::types::FuncClass::NonframeshiftInsertion
+                | varnova_core::types::FuncClass::NonframeshiftDeletion
+                | varnova_core::types::FuncClass::NonframeshiftBlockSubstitution
+                | varnova_core::types::FuncClass::SplicingVariant => "TIER_III",
+                _ => "TIER_IV",   // synonymous, intronic, intergenic — likely passenger
+            }
+        };
+
+        format!("\t{vaf_str}\t{germline_filter}\t{vicc_tier}")
+    } else {
+        String::new()
+    };
+
+    // ── ACMG/AMP 2015 classification (germline mode, on by default) ───
+    let acmg_cols = if !somatic_mode {
+        let gnomad_af = gnomad_col_offset
+            .and_then(|off| db_values.get(off))
+            .and_then(|v| parse_first_score(v));
+        let gnomad_loaded = gnomad_col_offset.is_some();
+        let clinvar_sig = clinvar_col_offset
+            .and_then(|off| db_values.get(off))
+            .map(|s| s.as_str())
+            .filter(|s| *s != ".");
+        let (sift, polyphen, cadd, revel, alpha) = match dbnsfp_offsets {
+            Some(offs) => {
+                let get = |o: &Option<usize>| o.and_then(|i| db_values.get(i))
+                    .and_then(|v| parse_first_score(v));
+                (get(&offs[0]), get(&offs[1]), get(&offs[2]), get(&offs[3]), get(&offs[4]))
+            }
+            None => (None, None, None, None, None),
+        };
+
+        let result = classify_acmg(&anno, gnomad_af, gnomad_loaded, clinvar_sig,
+            sift, polyphen, cadd, revel, alpha);
+        let evidence = if result.criteria.is_empty() {
+            ".".to_string()
+        } else {
+            result.criteria.join(",")
+        };
+        format!("\t{}\t{}", result.classification.as_str(), evidence)
+    } else {
+        String::new()
+    };
+
+    if passthrough && !passthrough_str.is_empty() {
+        format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}{}{}{}\t{}",
+            anno.variant.chrom, anno.variant.start, anno.variant.end,
+            anno.variant.ref_al, anno.variant.alt_al,
+            anno.func_str, anno.gene, anno.gene_detail,
+            anno.exonic_func, anno.aa_change_full,
+            db_values.join("\t"), pheno_cols, somatic_cols, acmg_cols,
+            passthrough_str,
+        )
+    } else {
+        format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}{}{}{}",
+            anno.variant.chrom, anno.variant.start, anno.variant.end,
+            anno.variant.ref_al, anno.variant.alt_al,
+            anno.func_str, anno.gene, anno.gene_detail,
+            anno.exonic_func, anno.aa_change_full,
+            db_values.join("\t"), pheno_cols, somatic_cols, acmg_cols,
+        )
+    }
 }
 
 // ── Index subcommand ──────────────────────────────────────────────────────────
