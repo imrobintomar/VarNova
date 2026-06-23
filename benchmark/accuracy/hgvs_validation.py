@@ -71,16 +71,16 @@ def mutalyzer_protein(tx, cdna, timeout=10):
     desc = data.get("protein", {}).get("description")
     if not desc:
         return None, "no protein description in response"
-    # e.g. "NM_004958.4(NP_004949.1):p.(Leu2427Pro)"
-    m = re.search(r"p\.\(?([A-Za-z]{3})(\d+)([A-Za-z]{3}|=|\?)\)?", desc)
+    # e.g. "NM_004958.4(NP_004949.1):p.(Leu2427Pro)" or, for a synonymous
+    # change, the bare "p.(=)" with no position/AA codes at all.
+    if "p.(=)" in desc or desc.endswith("p.="):
+        return "SYNONYMOUS", None
+    m = re.search(r"p\.\(?([A-Za-z]{3})(\d+)([A-Za-z]{3}|\?)\)?", desc)
     if not m:
         return None, f"could not parse protein desc: {desc}"
     ref_aa, pos, alt_aa = m.groups()
     ref1 = AA3_TO_1.get(ref_aa, "?")
-    if alt_aa == "=":
-        alt1 = ref1
-    else:
-        alt1 = AA3_TO_1.get(alt_aa, "?")
+    alt1 = AA3_TO_1.get(alt_aa, "?")
     return f"{ref1}{pos}{alt1}", None
 
 
@@ -118,7 +118,9 @@ def main():
             api_error += 1
             errors.append(f"  {chrom}:{pos} {ref}>{alt} {tx}:{cdna} -> ERROR: {err}")
             continue
-        if mut_aa == varnova_aa:
+        varnova_is_synonymous = bool(re.match(r"([A-Z])(\d+)\1$", varnova_aa or ""))
+        is_match = (mut_aa == varnova_aa) or (mut_aa == "SYNONYMOUS" and varnova_is_synonymous)
+        if is_match:
             agree += 1
         else:
             disagree += 1

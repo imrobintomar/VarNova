@@ -1,30 +1,8 @@
 #!/usr/bin/env python3
-"""
-VarNova accuracy validation — concordance against ANNOVAR and VEP.
-
-ANNOVAR comparison: direct positional join. VarNova's `varnova gene` output
-and ANNOVAR's `table_annovar.pl` multianno output are both driven from the
-same VCF in the same order with the same multi-allelic expansion rules, so
-row N in one corresponds to row N in the other. No coordinate join needed.
-
-VEP comparison: VEP does not expand multi-allelic records into separate rows
-and reports consequences in Ensembl vocabulary inside the CSQ INFO field, so
-this is a Chrom:Pos:Ref:Alt keyed join plus a consequence-term translation
-table, and only the single most-severe CSQ block per variant is compared.
-
-Usage:
-    python3 compute_accuracy.py \
-        --varnova results/varnova_gene.tsv \
-        --annovar results/annovar_full.hg38_multianno.txt \
-        --vep results/vep_full.vcf \
-        --out-dir accuracy/
-
-Exits non-zero if ANNOVAR concordance on Func.refGene/ExonicFunc.refGene
-falls below the configured threshold (default 99%, per validation.txt).
-"""
 import argparse
 import csv
 import gzip
+import re
 import sys
 from collections import Counter, defaultdict
 
@@ -75,6 +53,90 @@ def load_tsv(path):
                 row["Chr"] = normalize_chrom(row["Chr"])
             rows.append(row)
     return rows
+
+
+def normalize_cdna_snv(cdna):
+    """ANNOVAR and VarNova use DIFFERENT c. notation for the same SNV:
+    ANNOVAR:  c.{ref}{pos}{alt}   e.g. c.A1470G
+    VarNova:  c.{pos}{ref}>{alt}  e.g. c.1470A>G  (standard HGVS)
+    Comparing these as raw strings — as an earlier version of this script
+    did — makes every single matching SNV look like a mismatch (verified:
+    dropped a real benchmark run's AAChange concordance to 1.7%, when the
+    underlying calls actually agreed). Normalize both to (pos, ref, alt)
+    before comparing. Returns None for anything that isn't a plain SNV
+    (indels keep their raw string — both tools' indel notation already
+    starts with the position, so raw comparison is less broken there, just
+    not bulletproof for differing dup/ins/del conventions)."""
+    m = re.match(r"c\.(\d+)([ACGT])>([ACGT])$", cdna)
+    if m:
+        return (m.group(1), m.group(2), m.group(3))
+    m = re.match(r"c\.([ACGT])(\d+)([ACGT])$", cdna)
+    if m:
+        return (m.group(2), m.group(1), m.group(3))
+    return None
+
+
+def parse_aachange_set(field):
+    """AAChange.refGene: GENE:NM_xxx:exonN:c.XXX:p.YYY, comma-joined per
+    transcript. Returns a set of (transcript_without_version, normalized_c.)
+    pairs — cDNA-level identity is what actually matters; comparing the full
+    string (or including p.) would spuriously fail on cosmetic differences
+    (exon numbering conventions, protein 1-letter vs 3-letter style,
+    transcript version suffixes, and ANNOVAR-vs-HGVS c. notation order) that
+    don't reflect a real disagreement."""
+    out = set()
+    if not field or field == ".":
+        return out
+    for entry in field.split(","):
+        parts = entry.split(":")
+        if len(parts) < 4:
+            continue
+        tx = parts[1].split(".")[0]  # drop version suffix (NM_007294.4 -> NM_007294)
+        cdna = parts[3]
+        if not cdna.startswith("c."):
+            continue
+        snv = normalize_cdna_snv(cdna)
+        out.add((tx, snv) if snv else (tx, cdna))
+    return out
+
+
+def compare_aachange(varnova_rows, annovar_rows, report):
+    report.append("")
+    n = min(len(varnova_rows), len(annovar_rows))
+    exact, overlap, both_empty, compared = 0, 0, 0, 0
+
+    for i in range(n):
+        v, a = varnova_rows[i], annovar_rows[i]
+        if (v.get("Chr") != a.get("Chr") or v.get("Start") != a.get("Start")
+                or v.get("Ref") != a.get("Ref") or v.get("Alt") != a.get("Alt")):
+            continue
+        v_field = v.get("AAChange.refGene", ".")
+        a_field = a.get("AAChange.refGene", ".")
+        v_set = parse_aachange_set(v_field)
+        a_set = parse_aachange_set(a_field)
+        if not v_set and not a_set:
+            both_empty += 1
+            continue  # neither tool called a coding change here — not informative
+        compared += 1
+        if v_field == a_field:
+            exact += 1
+        if v_set & a_set:
+            overlap += 1
+
+    exact_pct = 100.0 * exact / compared if compared else 0.0
+    overlap_pct = 100.0 * overlap / compared if compared else 0.0
+    report.append(
+        f"AAChange.refGene (cDNA-level, {compared} rows where either tool called "
+        f"a coding change; {both_empty} rows where neither did, excluded):"
+    )
+    report.append(f"  exact full-string match:        {exact_pct:.3f}% ({exact}/{compared})")
+    report.append(
+        f"  at least one shared (tx, c.) pair: {overlap_pct:.3f}% ({overlap}/{compared}) "
+        f"— the more meaningful number; exact-string match is needlessly strict "
+        f"(transcript ordering, exon-numbering convention differ even when the "
+        f"underlying call is identical)"
+    )
+    return overlap_pct
 
 
 def precision_recall_f1(y_true, y_pred, labels):
@@ -164,8 +226,12 @@ def compare_annovar(varnova_rows, annovar_rows, report):
     prec, rec, f1 = precision_recall_f1(exonic_true, exonic_pred, exonic_labels)
     report.append(
         f"ExonicFunc.refGene — macro precision={prec:.4f} "
-        f"recall={rec:.4f} f1={f1:.4f} (ANNOVAR = ground truth)"
+        f"recall={rec:.4f} f1={f1:.4f} (ANNOVAR as pairwise reference, "
+        f"not ground truth — see majority_vote.py for a 3-tool comparison)"
     )
+
+    aachange_pct = compare_aachange(varnova_rows, annovar_rows, report)
+    headline_pct["AAChange.refGene"] = aachange_pct
 
     report.append("")
     report.append("Sample disagreements (up to 50 per column):")
@@ -280,11 +346,90 @@ def compare_vep(varnova_rows, vep_path, report):
         report.append(f"  macro precision={prec:.4f} recall={rec:.4f} f1={f1:.4f}")
 
 
+# ExonicFunc.refGene categories plausible for a damaging/pathogenic coding
+# variant. Note: a pathogenic variant CAN legitimately land outside this set
+# (e.g. a synonymous change that disrupts splicing, or a deep-intronic
+# variant), so this is a plausibility signal, not a correctness requirement.
+DAMAGING_EXONIC_FUNCS = {
+    "nonsynonymous SNV", "stopgain", "stoploss", "startloss",
+    "frameshift insertion", "frameshift deletion",
+    "nonframeshift insertion", "nonframeshift deletion",
+    "frameshift substitution", "nonframeshift substitution",
+}
+
+
+def compare_clinvar(full_annotated_path, report):
+    """Section 2 — clinical validation. Uses the full `varnova table` output
+    (gene-db + ClinVar filter-db), which carries VarNova's own independently
+    -derived Gene.refGene/ExonicFunc.refGene (from refGene + codon logic)
+    alongside a ClinVar significance column populated by a *separate* filter
+    -DB lookup. Checking the two against each other is not circular: ClinVar
+    significance doesn't feed into how Gene.refGene/ExonicFunc.refGene are
+    computed (only the ACMG_Classification column's ClinVar-override path
+    does that, which isn't used here)."""
+    report.append("")
+    report.append("=" * 70)
+    report.append("Section 2 — Clinical validation against ClinVar Pathogenic/Likely_pathogenic")
+    report.append("=" * 70)
+
+    rows = load_tsv(full_annotated_path)
+    if not rows or "ClinVar" not in rows[0]:
+        report.append("SKIPPED: no 'ClinVar' column found in this file — was it run with "
+                       "--filter-db <clinvar.txt>?")
+        return
+
+    n_total, n_gene_ok, n_damaging = 0, 0, 0
+    examples_no_gene = []
+    examples_benign_looking = []
+
+    for r in rows:
+        sig = r.get("ClinVar", ".")
+        if "Pathogenic" not in sig or "Benign" in sig:
+            continue  # keep Pathogenic / Likely_pathogenic / Pathogenic/Likely_pathogenic
+        n_total += 1
+        gene = r.get("Gene.refGene", "NONE")
+        exonic = r.get("ExonicFunc.refGene", ".")
+        gene_ok = gene not in ("NONE", ".", "")
+        if gene_ok:
+            n_gene_ok += 1
+        elif len(examples_no_gene) < 10:
+            examples_no_gene.append(
+                f"  {r.get('Chr')}:{r.get('Start')} {r.get('Ref')}>{r.get('Alt')} "
+                f"ClinVar='{sig}' Gene.refGene='{gene}'"
+            )
+        if exonic in DAMAGING_EXONIC_FUNCS:
+            n_damaging += 1
+        elif len(examples_benign_looking) < 10:
+            examples_benign_looking.append(
+                f"  {r.get('Chr')}:{r.get('Start')} {r.get('Ref')}>{r.get('Alt')} "
+                f"gene={gene} ClinVar='{sig}' ExonicFunc.refGene='{exonic}' "
+                f"(not necessarily wrong — could be a splice-disrupting synonymous "
+                f"change or a non-exonic regulatory variant)"
+            )
+
+    report.append(f"ClinVar Pathogenic/Likely_pathogenic variants in this run: {n_total}")
+    if n_total:
+        report.append(f"  assigned a real gene (Gene.refGene != NONE): "
+                       f"{100.0*n_gene_ok/n_total:.2f}% ({n_gene_ok}/{n_total})")
+        report.append(f"  exonic consequence plausible for damage "
+                       f"({sorted(DAMAGING_EXONIC_FUNCS)}): "
+                       f"{100.0*n_damaging/n_total:.2f}% ({n_damaging}/{n_total})")
+    if examples_no_gene:
+        report.append("-- Pathogenic/Likely_pathogenic with no assigned gene --")
+        report.extend(examples_no_gene)
+    if examples_benign_looking:
+        report.append("-- Pathogenic/Likely_pathogenic with a non-damaging-looking ExonicFunc --")
+        report.extend(examples_benign_looking)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--varnova", required=True)
     ap.add_argument("--annovar", required=True)
     ap.add_argument("--vep")
+    ap.add_argument("--full-annotated",
+                     help="optional — output of `varnova table` with a ClinVar filter-db, "
+                          "enables the ClinVar clinical-validation section")
     ap.add_argument("--out-dir", default=".")
     ap.add_argument("--threshold", type=float, default=CONCORDANCE_THRESHOLD)
     args = ap.parse_args()
@@ -297,6 +442,9 @@ def main():
 
     if args.vep:
         compare_vep(varnova_rows, args.vep, report)
+
+    if args.full_annotated:
+        compare_clinvar(args.full_annotated, report)
 
     text = "\n".join(report)
     print(text)

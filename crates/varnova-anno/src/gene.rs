@@ -5,7 +5,13 @@ use crate::exonic::{classify_coding_snv, classify_coding_indel};
 
 pub const SPLICING_THRESHOLD_DEFAULT: u32 = 2;
 const UPSTREAM_THRESHOLD:   u32 = 1_000;
-const DOWNSTREAM_THRESHOLD: u32 = 300;
+// ANNOVAR's annotate_variation.pl uses a single --neargene window (default
+// 1000) for both directions, not an asymmetric upstream/downstream split.
+// Verified against real disagreements: UTS2, ALDH9A1 and others sit
+// 570-760bp from a gene's downstream end, which ANNOVAR calls "downstream"
+// but a 300bp threshold here was missing entirely (falling through to
+// "intergenic").
+const DOWNSTREAM_THRESHOLD: u32 = 1_000;
 
 // ── Per-transcript annotation result ─────────────────────────────────────────
 
@@ -61,6 +67,40 @@ fn tx_priority(name: &str) -> u8 {
     else if base.starts_with("XM_") { 2 }
     else if base.starts_with("NR_") { 3 }
     else                            { 4 }
+}
+
+/// Cross-gene tie-break rank — used only to compare DIFFERENT genes' own
+/// best classifications against each other, never to compare transcripts
+/// of the SAME gene (that still uses FuncClass's normal Ord, where Intronic
+/// correctly beats NcRNA/NcRNAIntronic — verified against SCNN1D's own
+/// coding+noncoding isoforms).
+///
+/// ANNOVAR's real behavior is gene-aware: for the SAME gene's own multiple
+/// transcripts, the coding isoform wins; but ACROSS different genes (e.g. a
+/// coding gene MTOR overlapped by a separate antisense ncRNA gene MTOR-AS1),
+/// ANNOVAR ranks the ncRNA call above plain intronic/UTR. A single flat
+/// FuncClass::Ord can't express both rules at once — confirmed by testing:
+/// moving NcRNA/NcRNAIntronic above Intronic/UTR globally traded a 1,942-row
+/// win (cross-gene cases like MTOR/MTOR-AS1) for an 8,807-row regression
+/// (same-gene cases like SCNN1D). This rank is the cross-gene-only half of
+/// that fix; same-gene resolution still happens first via gene_best below,
+/// using the unmodified FuncClass::Ord.
+fn cross_gene_rank(func: &FuncClass) -> u8 {
+    match func {
+        FuncClass::FrameshiftInsertion | FuncClass::FrameshiftDeletion
+        | FuncClass::FrameshiftBlockSubstitution | FuncClass::StopGain
+        | FuncClass::StopLoss | FuncClass::StartLoss | FuncClass::NonsynonymousSNV
+        | FuncClass::NonframeshiftInsertion | FuncClass::NonframeshiftDeletion
+        | FuncClass::NonframeshiftBlockSubstitution | FuncClass::UnknownExonic => 0,
+        FuncClass::SplicingVariant => 1,
+        FuncClass::SynonymousSNV => 2,
+        FuncClass::NcRNA | FuncClass::NcRNAIntronic => 3,
+        FuncClass::UTR5 | FuncClass::UTR3 => 4,
+        FuncClass::Intronic => 5,
+        FuncClass::Upstream | FuncClass::Downstream => 6,
+        FuncClass::Intergenic => 7,
+        FuncClass::Unknown => 8,
+    }
 }
 
 pub fn annotate_gene(
@@ -128,7 +168,77 @@ pub fn annotate_gene_thresh(
         return intergenic(variant);
     }
 
-    let best_func = classified.iter().map(|(_, _, a)| a.func.clone()).min().unwrap();
+    // Level 1: each gene's OWN best classification, using FuncClass's normal
+    // severity Ord — this is what correctly resolves same-gene ties (e.g.
+    // SCNN1D's own coding + noncoding transcript isoforms: coding wins).
+    let mut gene_best: std::collections::HashMap<&str, FuncClass> = std::collections::HashMap::new();
+    for (gene, _, anno) in &classified {
+        gene_best.entry(gene.as_str())
+            .and_modify(|f| if anno.func < *f { *f = anno.func.clone() })
+            .or_insert_with(|| anno.func.clone());
+    }
+
+    // Level 2: pick the winning gene(s) by comparing each gene's own best
+    // classification against every OTHER gene's, using the cross-gene rank
+    // (this is what correctly resolves cross-gene ties, e.g. MTOR vs.
+    // MTOR-AS1: the ncRNA call wins there, the opposite preference from
+    // level 1's same-gene rule).
+    let best_cross_rank = gene_best.values().map(cross_gene_rank).min().unwrap();
+    let winning_genes_all: std::collections::HashSet<&str> = gene_best.iter()
+        .filter(|(_, f)| cross_gene_rank(f) == best_cross_rank)
+        .map(|(g, _)| *g)
+        .collect();
+
+    // One representative FuncClass PER winning gene (gene_best already
+    // resolved that internally — never re-opened here, so a gene's own
+    // multiple isoforms still single-winner exactly as before, e.g.
+    // SCNN1D-style coding-vs-own-ncRNA-isoform).
+    let mut distinct_funcs: std::collections::BTreeSet<FuncClass> = std::collections::BTreeSet::new();
+    for gene in &winning_genes_all {
+        distinct_funcs.insert(gene_best[gene].clone());
+    }
+
+    // Composite Func.refGene only applies to bucket pairs that are genuinely
+    // orthogonal/directional facts about DIFFERENT genes, not a severity
+    // gradient: Upstream/Downstream (rank 6) and UTR5/UTR3 (rank 4). A
+    // variant really can be upstream of one flanking gene *and* downstream
+    // of another (MIR200A/MIR200B, ADPRS/TEKT2 — verified non-overlapping
+    // against real refGene coords), or UTR5 of one overlapping gene *and*
+    // UTR3 of another (ADIRF/AGAP11) — ANNOVAR reports both, not a winner.
+    // Every OTHER tied bucket (e.g. NcRNA vs NcRNAIntronic, rank 3) is still
+    // a real severity gradient even across genes — ANNOVAR picks one
+    // winner there too, confirmed against GJA9-MYCBP/LOC105378663
+    // (ncRNA_exonic wins over ncRNA_intronic, not joined).
+    let composite_eligible = matches!(best_cross_rank, 4 | 6) && distinct_funcs.len() > 1;
+
+    let (final_funcs, winning_genes): (std::collections::BTreeSet<FuncClass>, std::collections::HashSet<&str>) =
+        if composite_eligible {
+            (distinct_funcs, winning_genes_all)
+        } else {
+            let single_best = distinct_funcs.into_iter().min().unwrap();
+            let genes = winning_genes_all.into_iter()
+                .filter(|g| gene_best[g] == single_best)
+                .collect();
+            let mut s = std::collections::BTreeSet::new();
+            s.insert(single_best);
+            (s, genes)
+        };
+
+    // BTreeSet iterates in ascending FuncClass::Ord order = most severe first.
+    let best_func = final_funcs.iter().next().cloned().unwrap();
+    let mut func_strs: Vec<&'static str> = final_funcs.iter().map(|f| f.as_func_str()).collect();
+    func_strs.dedup();
+    let func_str = func_strs.join(";");
+
+    // Transcript-level inclusion stays a per-gene exact match against that
+    // gene's OWN best (so multiple same-gene transcripts agreeing on the
+    // winning call still all contribute to GeneDetail/AAChange joining, as
+    // before) — only the set of WINNING GENES was widened above.
+    let included: Vec<&(String, String, TxAnno)> = classified.iter()
+        .filter(|(gene, _, anno)| {
+            winning_genes.contains(gene.as_str()) && anno.func == gene_best[gene.as_str()]
+        })
+        .collect();
 
     let mut gene_set = std::collections::BTreeSet::new();
     let mut gene_detail_parts: Vec<String> = Vec::new();
@@ -136,10 +246,7 @@ pub fn annotate_gene_thresh(
     let mut best_exonic_func = ".".to_string();
     let mut first_tx = String::new();
 
-    for (gene, tx_id, anno) in &classified {
-        if anno.func != best_func {
-            continue;
-        }
+    for (gene, tx_id, anno) in &included {
         gene_set.insert(gene.clone());
         if first_tx.is_empty() { first_tx = tx_id.clone(); }
         if best_exonic_func == "." && anno.exonic_func != "." {
@@ -157,7 +264,6 @@ pub fn annotate_gene_thresh(
     let gene_detail = gene_detail_parts.join(",");
     let exonic_func = best_exonic_func;
     let aa_change_full = aa_parts.join(",");
-    let func_str    = best_func.as_func_str().to_string();
 
     Annotation {
         variant:        variant.clone(),
@@ -476,6 +582,108 @@ mod tests {
         let anno = annotate_gene(&snv("1", 113, "C", "T"), &index, Some(&db));
         assert_ne!(anno.func, FuncClass::UnknownExonic, "exonic_func={}", anno.exonic_func);
         assert_ne!(anno.exonic_func, "unknown");
+    }
+
+    #[test]
+    fn test_cross_gene_ncrna_intronic_beats_coding_intronic() {
+        // Two DIFFERENT genes overlapping the same intronic position — one
+        // coding (GENEA, like MTOR), one non-coding (GENEB, like MTOR-AS1).
+        // ANNOVAR's real behavior picks the ncRNA call here (verified
+        // empirically against a real ANNOVAR run: MTOR/MTOR-AS1 and several
+        // other coding/antisense-ncRNA gene pairs).
+        let tx_coding = Transcript {
+            name: "NM_A#1#99".to_string(), gene: "GENEA".to_string(),
+            chrom: "1".to_string(), strand: Strand::Plus,
+            tx_start: 100, tx_end: 250, cds_start: 100, cds_end: 250,
+            exons: vec![(100, 150), (200, 250)], cds_len: 100, mrna_len: 100,
+        };
+        let tx_ncrna = Transcript {
+            name: "NR_B#1#99".to_string(), gene: "GENEB".to_string(),
+            chrom: "1".to_string(), strand: Strand::Plus,
+            tx_start: 100, tx_end: 250, cds_start: 251, cds_end: 250, // non-coding
+            exons: vec![(100, 150), (200, 250)], cds_len: 0, mrna_len: 100,
+        };
+        let index = GenomeIndex::build(vec![tx_coding, tx_ncrna]);
+
+        let anno = annotate_gene(&snv("1", 175, "A", "T"), &index, None);
+        assert_eq!(anno.func, FuncClass::NcRNAIntronic);
+        assert_eq!(anno.gene, "GENEB");
+    }
+
+    #[test]
+    fn test_same_gene_coding_beats_own_ncrna_isoform() {
+        // The SAME gene's own coding + non-coding transcript isoforms (like
+        // SCNN1D) — here the CODING isoform must win, the opposite
+        // preference from the cross-gene case above. Verified empirically:
+        // forcing ncRNA to win in this same-gene case regressed 8,807 real
+        // rows against a single 1,942-row cross-gene win.
+        let tx_coding = Transcript {
+            name: "NM_A#1#99".to_string(), gene: "SAMEGENE".to_string(),
+            chrom: "1".to_string(), strand: Strand::Plus,
+            tx_start: 100, tx_end: 250, cds_start: 100, cds_end: 250,
+            exons: vec![(100, 150), (200, 250)], cds_len: 100, mrna_len: 100,
+        };
+        let tx_ncrna = Transcript {
+            name: "NR_A#1#99".to_string(), gene: "SAMEGENE".to_string(),
+            chrom: "1".to_string(), strand: Strand::Plus,
+            tx_start: 100, tx_end: 250, cds_start: 251, cds_end: 250,
+            exons: vec![(100, 150), (200, 250)], cds_len: 0, mrna_len: 100,
+        };
+        let index = GenomeIndex::build(vec![tx_coding, tx_ncrna]);
+
+        let anno = annotate_gene(&snv("1", 175, "A", "T"), &index, None);
+        assert_eq!(anno.func, FuncClass::Intronic);
+        assert_eq!(anno.gene, "SAMEGENE");
+    }
+
+    #[test]
+    fn test_upstream_downstream_composite_from_two_flanking_genes() {
+        // GENEA starts at 1000 (variant 900 is 100bp upstream of it).
+        // GENEB ends at 800 (variant 900 is 100bp downstream of it).
+        // Neither gene overlaps the other or the variant itself — this is
+        // the MIR200A/MIR200B and ADPRS/TEKT2 case: ANNOVAR reports both
+        // flanking genes joined, not a single winner.
+        let tx_a = Transcript {
+            name: "NM_A#1#99".to_string(), gene: "GENEA".to_string(),
+            chrom: "1".to_string(), strand: Strand::Plus,
+            tx_start: 1000, tx_end: 2000, cds_start: 1000, cds_end: 2000,
+            exons: vec![(1000, 2000)], cds_len: 1000, mrna_len: 1000,
+        };
+        let tx_b = Transcript {
+            name: "NM_B#1#99".to_string(), gene: "GENEB".to_string(),
+            chrom: "1".to_string(), strand: Strand::Plus,
+            tx_start: 0, tx_end: 800, cds_start: 0, cds_end: 800,
+            exons: vec![(0, 800)], cds_len: 800, mrna_len: 800,
+        };
+        let index = GenomeIndex::build(vec![tx_a, tx_b]);
+
+        let anno = annotate_gene(&snv("1", 900, "A", "T"), &index, None);
+        assert_eq!(anno.func_str, "upstream;downstream");
+        assert_eq!(anno.gene, "GENEA,GENEB");
+    }
+
+    #[test]
+    fn test_utr5_utr3_composite_from_two_overlapping_genes() {
+        // GENEA's UTR3 (after its CDS) overlaps GENEB's UTR5 (before its
+        // CDS) at the same position — the ADIRF/AGAP11 case: two distinct
+        // genes, genuinely different UTR sides, both true simultaneously.
+        let tx_a = Transcript {
+            name: "NM_A#1#99".to_string(), gene: "GENEA".to_string(),
+            chrom: "1".to_string(), strand: Strand::Plus,
+            tx_start: 100, tx_end: 500, cds_start: 100, cds_end: 300,
+            exons: vec![(100, 500)], cds_len: 200, mrna_len: 400,
+        };
+        let tx_b = Transcript {
+            name: "NM_B#1#99".to_string(), gene: "GENEB".to_string(),
+            chrom: "1".to_string(), strand: Strand::Plus,
+            tx_start: 350, tx_end: 700, cds_start: 600, cds_end: 700,
+            exons: vec![(350, 700)], cds_len: 100, mrna_len: 350,
+        };
+        let index = GenomeIndex::build(vec![tx_a, tx_b]);
+
+        let anno = annotate_gene(&snv("1", 400, "A", "T"), &index, None);
+        assert_eq!(anno.func_str, "UTR5;UTR3");
+        assert_eq!(anno.gene, "GENEA,GENEB");
     }
 
     #[test]

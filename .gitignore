@@ -42,7 +42,7 @@ benchmark/accuracy/*.csv
 *.tbi
 *.tsv
 *.bed
-
+*.Dockerfile
 # Logs
 *.log
 
