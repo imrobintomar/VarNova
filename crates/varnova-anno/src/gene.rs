@@ -632,6 +632,7 @@ fn intergenic(variant: &Variant, index: &GenomeIndex) -> Annotation {
         gene_detail,
         exonic_func:    ".".into(),
         aa_change_full: String::new(),
+        near_splice_boundary: false,
         transcript:     String::new(),
         extra:          vec![],
     }
