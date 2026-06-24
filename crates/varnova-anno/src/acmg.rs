@@ -278,4 +278,198 @@ mod tests {
         let result = classify_acmg(&anno, Some(0.00001), true, None, None, None, None, None, None);
         assert!(result.criteria.contains(&"PM2"));
     }
+
+    // ════════════════════════════════════════════════════════════════════
+    // Option 1 — rule-correctness: each criterion fires/doesn't fire
+    // exactly per ITS OWN coded definition (not against any external
+    // truth source like ClinVar/InterVar, which the project deliberately
+    // does not treat as ground truth for ACMG specifically). Boundary
+    // values are tested explicitly since off-by-one/off-by-equals errors
+    // on a clinical threshold are exactly the kind of silent mistake that
+    // matters here.
+    // ════════════════════════════════════════════════════════════════════
+
+    #[test]
+    fn test_pvs1_fires_only_on_null_variant_types() {
+        for func in [FuncClass::FrameshiftInsertion, FuncClass::FrameshiftDeletion, FuncClass::StopGain] {
+            let anno = dummy_anno(func.clone());
+            let result = classify_acmg(&anno, None, false, None, None, None, None, None, None);
+            assert!(result.criteria.contains(&"PVS1"), "{func:?} should fire PVS1");
+        }
+    }
+
+    #[test]
+    fn test_pvs1_never_fires_on_non_null_variant_types() {
+        // Critical safety property: PVS1 is "very strong pathogenic" — it
+        // must never fire on a missense, synonymous, or in-frame change.
+        // A false PVS1 firing is exactly the kind of mistake that could
+        // wrongly escalate a benign variant toward "Pathogenic".
+        for func in [FuncClass::NonsynonymousSNV, FuncClass::SynonymousSNV,
+                     FuncClass::NonframeshiftInsertion, FuncClass::StopLoss] {
+            let anno = dummy_anno(func.clone());
+            let result = classify_acmg(&anno, None, false, None, None, None, None, None, None);
+            assert!(!result.criteria.contains(&"PVS1"), "{func:?} must NOT fire PVS1");
+        }
+    }
+
+    #[test]
+    fn test_pm2_boundary_exact_threshold_does_not_fire() {
+        // Code uses strict '<' — af exactly at 0.0001 must NOT fire.
+        let anno = dummy_anno(FuncClass::Intronic);
+        let result = classify_acmg(&anno, Some(0.0001), true, None, None, None, None, None, None);
+        assert!(!result.criteria.contains(&"PM2"));
+    }
+
+    #[test]
+    fn test_pm4_fires_only_on_inframe_indel_or_stoploss() {
+        for func in [FuncClass::NonframeshiftInsertion, FuncClass::NonframeshiftDeletion,
+                     FuncClass::NonframeshiftBlockSubstitution, FuncClass::StopLoss] {
+            let anno = dummy_anno(func.clone());
+            let result = classify_acmg(&anno, None, false, None, None, None, None, None, None);
+            assert!(result.criteria.contains(&"PM4"), "{func:?} should fire PM4");
+        }
+    }
+
+    #[test]
+    fn test_pm4_never_fires_on_frameshift_or_substitution_types() {
+        for func in [FuncClass::FrameshiftInsertion, FuncClass::NonsynonymousSNV, FuncClass::SynonymousSNV] {
+            let anno = dummy_anno(func.clone());
+            let result = classify_acmg(&anno, None, false, None, None, None, None, None, None);
+            assert!(!result.criteria.contains(&"PM4"), "{func:?} must NOT fire PM4");
+        }
+    }
+
+    #[test]
+    fn test_pp3_requires_at_least_three_of_five_damaging_predictors() {
+        let anno = dummy_anno(FuncClass::NonsynonymousSNV);
+        // exactly 2 damaging-direction signals (SIFT, PolyPhen) -> must NOT fire
+        let result = classify_acmg(&anno, None, false, None, Some(0.01), Some(0.95), None, None, None);
+        assert!(!result.criteria.contains(&"PP3"), "2 of 5 damaging signals must not be enough for PP3");
+        // exactly 3 (+ CADD) -> must fire
+        let result = classify_acmg(&anno, None, false, None, Some(0.01), Some(0.95), Some(25.0), None, None);
+        assert!(result.criteria.contains(&"PP3"));
+    }
+
+    #[test]
+    fn test_bp4_requires_at_least_three_of_five_benign_predictors() {
+        let anno = dummy_anno(FuncClass::NonsynonymousSNV);
+        let result = classify_acmg(&anno, None, false, None, Some(0.9), Some(0.05), None, None, None);
+        assert!(!result.criteria.contains(&"BP4"), "2 of 5 benign signals must not be enough for BP4");
+        let result = classify_acmg(&anno, None, false, None, Some(0.9), Some(0.05), Some(5.0), None, None);
+        assert!(result.criteria.contains(&"BP4"));
+    }
+
+    #[test]
+    fn test_ba1_boundary_exact_five_percent_does_not_fire_but_bs1_does() {
+        // Code uses strict '>' for BA1 (af > 0.05) — exactly 5% must NOT
+        // trigger BA1, but DOES satisfy BS1's '>0.01' in the else-if branch.
+        let anno = dummy_anno(FuncClass::Intronic);
+        let result = classify_acmg(&anno, Some(0.05), true, None, None, None, None, None, None);
+        assert!(!result.criteria.contains(&"BA1"), "exactly 5% AF must not trigger BA1");
+        assert!(result.criteria.contains(&"BS1"), "exactly 5% AF should still satisfy BS1 (>1%)");
+    }
+
+    #[test]
+    fn test_bs1_boundary_exact_one_percent_fires_nothing() {
+        // Code uses strict '>' for BS1 (af > 0.01) — exactly 1% must not
+        // trigger BS1, BA1, or PM2 (it's not rare enough for PM2 either).
+        let anno = dummy_anno(FuncClass::Intronic);
+        let result = classify_acmg(&anno, Some(0.01), true, None, None, None, None, None, None);
+        assert!(!result.criteria.contains(&"BS1"), "exactly 1% AF must not trigger BS1");
+        assert!(!result.criteria.contains(&"BA1"));
+        assert!(!result.criteria.contains(&"PM2"));
+    }
+
+    #[test]
+    fn test_bp7_fires_only_on_synonymous() {
+        let anno = dummy_anno(FuncClass::SynonymousSNV);
+        let result = classify_acmg(&anno, None, false, None, None, None, None, None, None);
+        assert!(result.criteria.contains(&"BP7"));
+
+        let anno2 = dummy_anno(FuncClass::NonsynonymousSNV);
+        let result2 = classify_acmg(&anno2, None, false, None, None, None, None, None, None);
+        assert!(!result2.criteria.contains(&"BP7"));
+    }
+
+    #[test]
+    fn test_clinvar_pathogenic_override_wins_even_against_strong_benign_evidence() {
+        // Even if population frequency AND every computational signal say
+        // benign, an explicit ClinVar "Pathogenic" significance must still
+        // force the final classification to Pathogenic — this override
+        // exists specifically so a known-pathogenic variant is never
+        // silently downgraded by the automated scoring path. (This is the
+        // override itself being tested, not a claim that ClinVar's label
+        // is always correct — see the comment at the ClinVar_P branch.)
+        let anno = dummy_anno(FuncClass::NonsynonymousSNV);
+        let result = classify_acmg(
+            &anno,
+            Some(0.20), true,           // common in population -> BA1 (strong benign)
+            Some("Pathogenic"),
+            Some(0.9), Some(0.05), Some(5.0), Some(0.1), Some(0.1), // all benign-direction
+        );
+        assert_eq!(result.classification, AcmgClass::Pathogenic);
+    }
+
+    // ════════════════════════════════════════════════════════════════════
+    // Option 2 — internal logical-consistency: certain criteria pairs are
+    // mutually exclusive BY DEFINITION (e.g. "common in population" and
+    // "absent from population" can't both be true of the same variant).
+    // This sweeps a representative grid of inputs and confirms the
+    // classifier never produces a logically impossible pair — checkable
+    // purely from the rules' own structure, no external truth needed.
+    // ════════════════════════════════════════════════════════════════════
+
+    #[test]
+    fn test_no_logically_contradictory_criteria_pairs_across_input_grid() {
+        let forbidden_pairs: &[(&str, &str)] = &[
+            ("BA1", "PM2"),  // can't be both common (>5%) and absent/rare
+            ("BS1", "PM2"),  // can't be both >1% and absent/rare
+            ("BA1", "BS1"),  // mutually exclusive af bands (if/else-if)
+            ("PVS1", "BP7"), // can't be both a null variant and synonymous
+            ("PVS1", "PM4"), // null-variant func types and inframe/stoploss func types are disjoint
+            ("PP3", "BP4"),  // would require >=3 damaging AND >=3 benign from only 5 disjoint-threshold scores
+        ];
+
+        let afs = [None, Some(0.0), Some(0.00001), Some(0.0001), Some(0.001),
+                   Some(0.01), Some(0.05), Some(0.06), Some(0.5)];
+        let funcs = [
+            FuncClass::FrameshiftInsertion, FuncClass::StopGain, FuncClass::NonsynonymousSNV,
+            FuncClass::SynonymousSNV, FuncClass::NonframeshiftDeletion, FuncClass::StopLoss,
+            FuncClass::Intronic,
+        ];
+        // damaging value, benign value, neutral value, missing — per predictor
+        let sift    = [None, Some(0.01), Some(0.9), Some(0.3)];
+        let polyphen = [None, Some(0.95), Some(0.05), Some(0.5)];
+        let cadd    = [None, Some(25.0), Some(5.0), Some(15.0)];
+        let revel   = [None, Some(0.8), Some(0.1), Some(0.4)];
+        let alpha   = [None, Some(0.7), Some(0.1), Some(0.45)];
+
+        let mut checked = 0u64;
+        for func in &funcs {
+            for af in &afs {
+                for &s in &sift {
+                    for &p in &polyphen {
+                        for &c in &cadd {
+                            for &r in &revel {
+                                for &a in &alpha {
+                                    let anno = dummy_anno(func.clone());
+                                    let result = classify_acmg(&anno, *af, true, None, s, p, c, r, a);
+                                    checked += 1;
+                                    for &(x, y) in forbidden_pairs {
+                                        assert!(
+                                            !(result.criteria.contains(&x) && result.criteria.contains(&y)),
+                                            "contradictory pair {x}+{y} fired together: func={func:?} af={af:?} \
+                                             sift={s:?} polyphen={p:?} cadd={c:?} revel={r:?} alpha={a:?} \
+                                             criteria={:?}", result.criteria
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 10_000, "grid sweep should exercise a large input space, only checked {checked}");
+    }
 }

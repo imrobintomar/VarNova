@@ -168,6 +168,114 @@ fn genomic_to_mrna_minus(pos: u32, exons: &[(u32, u32)]) -> Option<u32> {
     None
 }
 
+/// HGVS intron-relative cDNA position for a genomic position that falls
+/// strictly inside an intron of `tx` (not inside any exon) — e.g.
+/// "1653+1" or "1177-2". Convention: offset from whichever flanking exon
+/// boundary is closer — '+' from the upstream (5') exon's last base when
+/// in the intron's first half, '-' from the downstream (3') exon's first
+/// base when in the second half. This is responsible for the single
+/// largest category of HGVS.c mismatches found against a real 95,599-
+/// variant ClinVar gold-standard benchmark (splicing 88.7% + intronic
+/// 10.2% of the gap) — VarNova previously emitted no c. notation at all
+/// for non-exonic positions. Returns None for non-coding transcripts, a
+/// position not genuinely between two exons of this transcript, or an
+/// anchor exon boundary outside the CDS (5'/3' UTR-adjacent introns —
+/// HGVS uses a different c.-10/c.*5 convention there, not handled here).
+pub fn intron_relative_cds_pos(genomic_pos: u32, tx: &Transcript) -> Option<String> {
+    let (cds_pos, sign, offset) = intron_relative_cds_pos_raw(genomic_pos, tx)?;
+    Some(format!("{cds_pos}{sign}{offset}"))
+}
+
+/// Same computation as `intron_relative_cds_pos`, but returns the raw
+/// (anchor cds position, sign, offset) instead of a formatted string —
+/// lets callers combine two intronic positions into a range (e.g. for a
+/// deletion/insertion spanning multiple intronic bases) when they share
+/// the same anchor and sign, rather than re-parsing a formatted string.
+fn intron_relative_cds_pos_raw(genomic_pos: u32, tx: &Transcript) -> Option<(u32, char, u32)> {
+    if tx.exons.len() < 2 || !tx.is_coding() {
+        return None;
+    }
+    // exons in 5'->3' transcript-direction order
+    let ordered: Vec<(u32, u32)> = if tx.strand == Strand::Minus {
+        tx.exons.iter().rev().cloned().collect()
+    } else {
+        tx.exons.clone()
+    };
+    for i in 0..ordered.len() - 1 {
+        let (cur_s, cur_e) = ordered[i];
+        let (next_s, next_e) = ordered[i + 1];
+        let (intron_lo, intron_hi, upstream_exon_end, downstream_exon_start) = if tx.strand == Strand::Plus {
+            (cur_e + 1, next_s.saturating_sub(1), cur_e, next_s)
+        } else {
+            (next_e + 1, cur_s.saturating_sub(1), cur_s, next_e)
+        };
+        if intron_lo > intron_hi || genomic_pos < intron_lo || genomic_pos > intron_hi {
+            continue;
+        }
+        let dist_upstream = if tx.strand == Strand::Plus {
+            genomic_pos - upstream_exon_end
+        } else {
+            upstream_exon_end - genomic_pos
+        };
+        let dist_downstream = if tx.strand == Strand::Plus {
+            downstream_exon_start - genomic_pos
+        } else {
+            genomic_pos - downstream_exon_start
+        };
+        let (anchor_genomic, offset, sign) = if dist_upstream <= dist_downstream {
+            (upstream_exon_end, dist_upstream, '+')
+        } else {
+            (downstream_exon_start, dist_downstream, '-')
+        };
+        let (mrna_pos, cds_mrna_start) = calc_positions(anchor_genomic, tx)?;
+        if mrna_pos < cds_mrna_start {
+            return None; // anchor exon boundary is in the 5' UTR
+        }
+        let cds_end_mrna = calc_positions(
+            if tx.strand == Strand::Plus { tx.cds_end } else { tx.cds_start },
+            tx,
+        )?.0;
+        if mrna_pos > cds_end_mrna {
+            return None; // anchor exon boundary is in the 3' UTR
+        }
+        let cds_pos = mrna_pos - cds_mrna_start + 1;
+        return Some((cds_pos, sign, offset));
+    }
+    None
+}
+
+/// Intron-relative HGVS.c range for an indel spanning two intronic genomic
+/// positions (e.g. "1653+1_1653+3del") — only handles the common case
+/// where both endpoints fall in the same intron on the same side of the
+/// donor/acceptor midpoint (same anchor cds position and sign); anything
+/// crossing the midpoint or an exon boundary returns None and falls back
+/// to no c. notation, same as before this function existed.
+pub fn intron_relative_range(start: u32, end: u32, tx: &Transcript) -> Option<(String, String)> {
+    let (cds1, sign1, off1) = intron_relative_cds_pos_raw(start, tx)?;
+    let (cds2, sign2, off2) = intron_relative_cds_pos_raw(end, tx)?;
+    if cds1 != cds2 || sign1 != sign2 {
+        return None;
+    }
+    let (lo, hi) = if off1 <= off2 { (off1, off2) } else { (off2, off1) };
+    Some((format!("{cds1}{sign1}{lo}"), format!("{cds1}{sign1}{hi}")))
+}
+
+/// Like `intron_relative_range`, but preserves input order instead of
+/// sorting by offset — needed for insertion notation ("c.X_Yins..."),
+/// where X must be the anchor (immediately before the insertion) and Y
+/// the next adjacent base in transcript direction, regardless of which
+/// has the numerically larger offset (on the '-' side of an intron,
+/// moving toward the downstream exon DECREASES the offset, so anchor-then-
+/// next is not always ascending).
+pub fn intron_relative_pair_ordered(first: u32, second: u32, tx: &Transcript) -> Option<(String, String)> {
+    let (cds1, sign1, off1) = intron_relative_cds_pos_raw(first, tx)?;
+    let (cds2, sign2, off2) = intron_relative_cds_pos_raw(second, tx)?;
+    if cds1 != cds2 || sign1 != sign2 {
+        return None;
+    }
+    Some((format!("{cds1}{sign1}{off1}"), format!("{cds1}{sign1}{off2}")))
+}
+
 /// Validate that a transcript's CDS, as recorded in the gene DB, actually
 /// starts with ATG and ends in a stop codon. ANNOVAR defers to "unknown"
 /// for any transcript that fails this check rather than trust a CDS/reading
@@ -415,6 +523,59 @@ pub fn classify_coding_indel(
 mod tests {
     use super::*;
     use varnova_core::types::{Strand, Transcript};
+
+    #[test]
+    fn test_intron_relative_cds_pos_picks_nearest_boundary() {
+        // Two exons, plus strand: exon1 100-150 (cds1-51), exon2 200-250
+        // (cds52-102). Intron spans genomic 151-199.
+        let exons = vec![(100u32, 150u32), (200u32, 250u32)];
+        let tx = make_tx(Strand::Plus, exons, 100, 250);
+
+        // genomic 152 is 2bp into the intron from exon1's end (150) and
+        // 48bp from exon2's start (200) — closer to upstream, so "+".
+        assert_eq!(intron_relative_cds_pos(152, &tx), Some("51+2".to_string()));
+
+        // genomic 195 is 45bp from exon1's end and 5bp from exon2's start
+        // (200) — closer to downstream, so "-".
+        assert_eq!(intron_relative_cds_pos(195, &tx), Some("52-5".to_string()));
+    }
+
+    #[test]
+    fn test_intron_relative_cds_pos_minus_strand() {
+        // Minus strand: transcript direction runs genomically right-to-left,
+        // so exon2 (200-250, lower genomic coords) is downstream of exon1
+        // (300-350) in transcript order. cds_start/cds_end on a minus-strand
+        // transcript are still genomic-min/genomic-max per this codebase's
+        // convention (see calc_positions' Strand::Minus branch).
+        let exons = vec![(200u32, 250u32), (300u32, 350u32)];
+        let tx = make_tx(Strand::Minus, exons, 200, 350);
+
+        // genomic 295 is 5bp (in transcript direction) from exon1's end
+        // (300, the upstream/5' boundary for a minus-strand transcript) —
+        // closer to upstream, so "+".
+        assert_eq!(intron_relative_cds_pos(295, &tx), Some("51+5".to_string()));
+    }
+
+    #[test]
+    fn test_intron_relative_range_for_deletion() {
+        let exons = vec![(100u32, 150u32), (200u32, 250u32)];
+        let tx = make_tx(Strand::Plus, exons, 100, 250);
+
+        // delete genomic 152-154 (3bp), both close to the upstream boundary.
+        let result = intron_relative_range(152, 154, &tx);
+        assert_eq!(result, Some(("51+2".to_string(), "51+4".to_string())));
+    }
+
+    #[test]
+    fn test_intron_relative_pair_ordered_for_insertion() {
+        let exons = vec![(100u32, 150u32), (200u32, 250u32)];
+        let tx = make_tx(Strand::Plus, exons, 100, 250);
+
+        // insertion anchored at genomic 152, next base at 153 — both '+'
+        // side, ordered (anchor, next) regardless of numeric offset.
+        let result = intron_relative_pair_ordered(152, 153, &tx);
+        assert_eq!(result, Some(("51+2".to_string(), "51+3".to_string())));
+    }
 
     fn make_tx(strand: Strand, exons: Vec<(u32, u32)>, cds_start: u32, cds_end: u32) -> Transcript {
         Transcript {

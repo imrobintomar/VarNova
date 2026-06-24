@@ -1,7 +1,8 @@
 use varnova_core::types::{Annotation, FuncClass, Strand, Transcript, Variant};
 use varnova_core::GenomeIndex;
 use varnova_io::mrna::MrnaDb;
-use crate::exonic::{classify_coding_snv, classify_coding_indel};
+use crate::exonic::{classify_coding_snv, classify_coding_indel, intron_relative_cds_pos,
+                     intron_relative_range, intron_relative_pair_ordered};
 
 pub const SPLICING_THRESHOLD_DEFAULT: u32 = 2;
 const UPSTREAM_THRESHOLD:   u32 = 1_000;
@@ -403,12 +404,78 @@ fn classify_tx(
         }
     }
 
+    // Intron-relative HGVS.c (e.g. "1653+1", "1177-2") for coding
+    // transcripts — this is the single largest category of HGVS.c
+    // mismatches found against a real 95,599-variant ClinVar gold-standard
+    // benchmark (splicing + intronic together were 98.9% of the "no c.
+    // notation at all" gap). ClinVar's own curated Name field always
+    // includes this for splice/intronic positions; VarNova previously
+    // emitted nothing. No protein-level (p.) portion — these don't have a
+    // direct protein consequence to report.
+    let intron_aa_change = if !coding {
+        String::new()
+    } else if variant.ref_al.len() == 1 && variant.alt_al.len() == 1
+        && variant.ref_al != "-" && variant.alt_al != "-"
+    {
+        // plain SNV — append the base-change suffix (90% of splicing/
+        // intronic ClinVar variants in the gold-standard benchmark) to
+        // match ClinVar's full HGVSc string (e.g. "c.4-1G>A").
+        intron_relative_cds_pos(variant.start, tx).map(|pos| {
+            let comp = |b: u8| -> u8 {
+                match b.to_ascii_uppercase() {
+                    b'A' => b'T', b'T' => b'A', b'C' => b'G', b'G' => b'C', other => other,
+                }
+            };
+            let r = variant.ref_al.as_bytes()[0];
+            let a = variant.alt_al.as_bytes()[0];
+            let (rc, ac) = if tx.strand == Strand::Minus {
+                (comp(r) as char, comp(a) as char)
+            } else {
+                (r.to_ascii_uppercase() as char, a.to_ascii_uppercase() as char)
+            };
+            format!("{gene}:{tx_id}:intron:c.{pos}{rc}>{ac}")
+        }).unwrap_or_default()
+    } else if variant.alt_al == "-" {
+        // deletion entirely within the intron.
+        intron_relative_range(variant.start, variant.end, tx).map(|(lo, hi)| {
+            if lo == hi {
+                format!("{gene}:{tx_id}:intron:c.{lo}del")
+            } else {
+                format!("{gene}:{tx_id}:intron:c.{lo}_{hi}del")
+            }
+        }).unwrap_or_default()
+    } else if variant.ref_al == "-" {
+        // insertion: variant.start is the anchor (base immediately before
+        // the insertion); the next adjacent base in TRANSCRIPT direction
+        // is +1 genomically on the plus strand, -1 on the minus strand.
+        let next_genomic = if tx.strand == Strand::Minus {
+            variant.start.saturating_sub(1)
+        } else {
+            variant.start + 1
+        };
+        intron_relative_pair_ordered(variant.start, next_genomic, tx).map(|(lo, hi)| {
+            let ins_owned: Vec<u8> = if tx.strand == Strand::Minus {
+                variant.alt_al.as_bytes().iter().rev().map(|&b| {
+                    match b.to_ascii_uppercase() {
+                        b'A' => b'T', b'T' => b'A', b'C' => b'G', b'G' => b'C', other => other,
+                    }
+                }).collect()
+            } else {
+                variant.alt_al.as_bytes().to_vec()
+            };
+            let seq = std::str::from_utf8(&ins_owned).unwrap_or("N");
+            format!("{gene}:{tx_id}:intron:c.{lo}_{hi}ins{seq}")
+        }).unwrap_or_default()
+    } else {
+        String::new()
+    };
+
     if splicing {
         return Some(TxAnno {
             func:        FuncClass::SplicingVariant,
             gene_detail: splice_detail,
             exonic_func: ".".into(),
-            aa_change:   String::new(),
+            aa_change:   intron_aa_change,
         });
     }
 
@@ -420,7 +487,7 @@ fn classify_tx(
         func,
         gene_detail: tx_id.clone(),
         exonic_func: ".".into(),
-        aa_change:   String::new(),
+        aa_change:   intron_aa_change,
     })
 }
 
