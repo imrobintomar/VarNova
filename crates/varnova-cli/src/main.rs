@@ -497,15 +497,23 @@ struct TableArgs {
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    // Auto-load MANE Select if available in standard locations
-    for candidate in &[
-        std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
-            .join("varnova_db/MANE.GRCh38.v1.3.summary.txt"),
-        std::path::PathBuf::from("/home/drprabudh/varnova_db/MANE.GRCh38.v1.3.summary.txt"),
-    ] {
-        if candidate.exists() {
-            load_mane_select(candidate);
-            break;
+    // Auto-load MANE Select if available in standard locations. Glob for
+    // any MANE.GRCh38.vX.X.summary.txt instead of hardcoding one version —
+    // NCBI revises this file periodically (the previously hardcoded v1.3
+    // path silently found nothing once a newer version was downloaded).
+    let mane_dirs = [
+        std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("varnova_db"),
+        std::path::PathBuf::from("/home/drprabudh/varnova_db"),
+    ];
+    'outer: for dir in &mane_dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.starts_with("MANE.GRCh38.") && name.ends_with(".summary.txt") {
+                load_mane_select(&path);
+                break 'outer;
+            }
         }
     }
 

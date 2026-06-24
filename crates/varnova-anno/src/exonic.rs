@@ -294,7 +294,14 @@ pub fn classify_coding_indel(
         } else if is_dup {
             format!("c.{}_{}dup", cds_pos - ins_len + 1, cds_pos)
         } else {
-            format!("c.{}_{}ins{}", cds_pos - 1, cds_pos,
+            // Same off-by-one as the dup case above: cds_pos is the anchor
+            // (last base before the gap), so the flanking pair for a plain
+            // insertion is (cds_pos, cds_pos+1), not (cds_pos-1, cds_pos) —
+            // confirmed systematic via real ClinVar data: 506 cases where
+            // VarNova and ClinVar reported the identical inserted content
+            // but VarNova's position was exactly 1 lower, vs only 6 cases
+            // with any other offset.
+            format!("c.{}_{}ins{}", cds_pos, cds_pos + 1,
                     std::str::from_utf8(ins).unwrap_or("N"))
         };
 
@@ -628,6 +635,40 @@ mod tests {
         // bug — this is what bcftools norm/vt normalize/real HGVS tools
         // also do: shift by raw sequence identity, not codon awareness).
         assert!(result.detail.contains("c.56_58del"), "detail was: {}", result.detail);
+    }
+
+    #[test]
+    fn test_plain_insertion_flanking_positions_are_anchor_and_next() {
+        use rustc_hash::FxHashMap;
+        use varnova_io::mrna::MrnaDb;
+
+        // Valid ORF: ATG + AAA (Lys) + TAA, 9 bases, cds1-9.
+        let exons = vec![(100u32, 108u32)];
+        let tx = make_tx(Strand::Plus, exons, 100, 108);
+
+        let mut mrna = b"ATG".to_vec();
+        mrna.extend_from_slice(b"AAA");
+        mrna.extend_from_slice(b"TAA");
+        let mut map = FxHashMap::default();
+        map.insert("NM_TEST".to_string(), mrna);
+        let db = MrnaDb::from_map(map);
+
+        // insert "G" right after cds4 (genomic 103) — 'G' doesn't match
+        // either neighboring base, so no dup/rotation applies; this isolates
+        // the plain-insertion flanking-position formula on its own.
+        let ins = Variant {
+            chrom: "1".to_string(), start: 103, end: 103,
+            ref_al: "-".to_string(), alt_al: "G".to_string(),
+            info: None, tumor_vaf: None, vcf_original: None,
+        };
+        let result = classify_coding_indel(&ins, &tx, &db, 1).unwrap();
+        // The anchor (last base before the gap) is cds4, so the flanking
+        // pair must be (4,5) — confirmed systematic off-by-one on this
+        // formula via real ClinVar data: 506 cases where VarNova and
+        // ClinVar reported identical inserted content but VarNova's
+        // position was exactly 1 lower than ClinVar's, vs only 6 cases
+        // with any other offset.
+        assert!(result.detail.contains("c.4_5insG"), "detail was: {}", result.detail);
     }
 
     #[test]

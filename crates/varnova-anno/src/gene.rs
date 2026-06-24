@@ -31,22 +31,37 @@ static MANE_SELECT: std::sync::OnceLock<std::collections::HashSet<String>> =
 
 /// Load MANE Select transcript list from file.
 /// Called once at startup when the file exists.
+///
+/// Looks up the `RefSeq_nuc` and `MANE_status` columns BY NAME from the
+/// header row rather than hardcoding indices — the real NCBI
+/// MANE.GRCh38.vX.X.summary.txt format (#NCBI_GeneID, Ensembl_Gene,
+/// HGNC_ID, symbol, name, RefSeq_nuc, RefSeq_prot, Ensembl_nuc,
+/// Ensembl_prot, MANE_status, ...) has RefSeq_nuc at column 6 and
+/// MANE_status at column 10 (1-based) — neither matches the previously
+/// hardcoded indices 5/8, so this was silently loading zero transcripts
+/// from any real MANE file. Verified against the actual v1.5 file.
 pub fn load_mane_select(path: &std::path::Path) {
     if !path.exists() { return; }
     let mut set = std::collections::HashSet::new();
     if let Ok(f) = std::fs::File::open(path) {
         use std::io::BufRead;
-        let mut header = true;
-        for line in std::io::BufReader::new(f).lines().flatten() {
-            if header { header = false; continue; }
-            // Format: Ensembl_Gene\tHGNC\tSymbol\tNCBI_Gene\tRefSeq_nuc\tRefSeq_prot\tEnsembl_nuc\tMANE_status
+        let mut lines = std::io::BufReader::new(f).lines().flatten();
+        let Some(header_line) = lines.next() else { return };
+        let header: Vec<&str> = header_line.trim_start_matches('#').split('\t').collect();
+        let refseq_idx = header.iter().position(|c| *c == "RefSeq_nuc");
+        let status_idx = header.iter().position(|c| *c == "MANE_status");
+        let (Some(refseq_idx), Some(status_idx)) = (refseq_idx, status_idx) else {
+            log::warn!("MANE file missing RefSeq_nuc/MANE_status columns — skipping");
+            return;
+        };
+        for line in lines {
             let cols: Vec<&str> = line.split('\t').collect();
-            if cols.len() >= 8 && cols[7].contains("MANE Select") {
-                if let Some(nm) = cols.get(4) {
-                    // Strip version: NM_007294.4 → NM_007294
-                    let base = nm.split('.').next().unwrap_or(nm);
-                    set.insert(base.to_string());
-                }
+            if cols.len() > refseq_idx && cols.len() > status_idx
+                && cols[status_idx].contains("MANE Select")
+            {
+                // Strip version: NM_007294.4 → NM_007294
+                let base = cols[refseq_idx].split('.').next().unwrap_or(cols[refseq_idx]);
+                set.insert(base.to_string());
             }
         }
     }
