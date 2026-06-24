@@ -248,28 +248,34 @@ pub fn classify_coding_indel(
         } else {
             variant.alt_al.as_bytes().to_vec()
         };
-        let ins = ins_owned.as_slice();
-        let ins_len = ins.len() as u32;
+        let ins_len = ins_owned.len() as u32;
 
-        // HGVS 3'-rule: when the inserted sequence is immediately followed
-        // by a copy of itself (a repeat/microsatellite context), HGVS
-        // requires describing the insertion at the RIGHTMOST (most 3')
-        // equivalent position, not wherever the VCF happened to anchor it.
-        // Shifting right by ins.len() each time the following bases still
-        // match `ins` produces the same net sequence — verified this is
-        // exactly why VarNova's c./p. notation disagreed with ClinVar's own
-        // curated notation on ~9% of indels in repetitive contexts (real
-        // ClinVar gold-standard benchmark, not a guess).
+        // HGVS 3'-rule via single-base rotation — the textbook indel-
+        // normalization algorithm (the same one bcftools norm/vt normalize/
+        // Mutalyzer/VEP's --hgvs mode use): an insertion of `ins` right
+        // after position p is equivalent to inserting the 1-base-rotated
+        // sequence right after p+1, as long as the base entering the
+        // window (mrna[p+1]) equals the base leaving it (ins[0]). Repeating
+        // single-base steps (rather than whole-block shifts of ins.len() at
+        // a time) finds the true rightmost (most 3') equivalent position
+        // for ANY repeat period, not just ones that evenly divide the
+        // insertion length — verified against real ClinVar gold-standard
+        // mismatches where a whole-block shift stopped short (e.g.
+        // c.570_574dup vs ClinVar's correct c.574_578dup for the same
+        // GGGCC insertion, whose underlying repeat period is shorter than
+        // the 5-base insertion length).
+        let mut ins_rot = ins_owned;
         let mut ins_point = cds_mrna_start as usize + cds_pos as usize - 2; // 0-based; insert right after this index
         loop {
-            let next_start = ins_point + 1;
-            let next_end = next_start + ins.len();
-            if next_end <= mrna.len() && &mrna[next_start..next_end] == ins {
-                ins_point += ins.len();
-            } else {
+            let next = ins_point + 1;
+            if next >= mrna.len() || mrna[next] != ins_rot[0] {
                 break;
             }
+            ins_rot.remove(0);
+            ins_rot.push(mrna[next]);
+            ins_point += 1;
         }
+        let ins = ins_rot.as_slice();
         let cds_pos = (ins_point as u32) + 2 - cds_mrna_start;
 
         // check for duplication (HGVS: c.5266dup vs c.5266_5267ins) at the
@@ -331,23 +337,23 @@ pub fn classify_coding_indel(
             (cds_pos.min(raw_cds_end), cds_pos.max(raw_cds_end))
         };
 
-        // HGVS 3'-rule, same principle as the insertion case above: when the
-        // deleted block is immediately followed by an identical copy of
-        // itself (tandem repeat context), HGVS requires the rightmost
-        // equivalent position — shifting the deletion start+end together by
-        // del_len each time still represents the same net deletion.
+        // HGVS 3'-rule via single-base rotation, same principle and same
+        // reason as the insertion case above: shifting the deletion window
+        // one base at a time (rather than in whole-del_len blocks) finds
+        // the true rightmost equivalent position for any repeat period —
+        // a deletion of mrna[s..s+L) is equivalent to mrna[s+1..s+1+L) iff
+        // the base leaving the window (mrna[s]) equals the base entering it
+        // (mrna[s+L]); no need to track deleted content itself, only the
+        // window's start index, since the deletion's c. notation is
+        // position-only (no base letters).
         let del_len_usize = del_len as usize;
         let mut del_start_abs = cds_mrna_start as usize + cds_del_start as usize - 2;
         loop {
-            let after_start = del_start_abs + del_len_usize;
-            let after_end = after_start + del_len_usize;
-            if after_end <= mrna.len()
-                && mrna[after_start..after_end] == mrna[del_start_abs..del_start_abs + del_len_usize]
-            {
-                del_start_abs += del_len_usize;
-            } else {
+            let after = del_start_abs + del_len_usize;
+            if after >= mrna.len() || mrna[after] != mrna[del_start_abs] {
                 break;
             }
+            del_start_abs += 1;
         }
         let cds_del_start = (del_start_abs as u32) + 2 - cds_mrna_start;
         let cds_del_end = cds_del_start + del_len - 1;
@@ -614,13 +620,14 @@ mod tests {
         };
         let result = classify_coding_indel(&del, &tx, &db, 1).unwrap();
         // HGVS ranges must be ascending (lower cds position first). The
-        // deletion lands in a homopolymer T-run (cds 4-57) that — by base
-        // identity alone — extends one further base into the stop codon's
-        // leading T (cds 58), so the HGVS 3'-rule correctly right-shifts
-        // the originally-anchored c.51_53 to the rightmost equivalent
-        // position, c.54_56 (not a bug — verified this is the real ClinVar
-        // convention for indels in repetitive sequence contexts).
-        assert!(result.detail.contains("c.54_56del"), "detail was: {}", result.detail);
+        // deletion lands in a homopolymer T-run (cds 4-57) that — by raw
+        // base identity alone — extends one further base into the stop
+        // codon's leading T (cds 58), so the single-base-rotation 3'-rule
+        // correctly right-shifts the originally-anchored c.51_53 all the
+        // way to c.56_58, the true rightmost equivalent position (not a
+        // bug — this is what bcftools norm/vt normalize/real HGVS tools
+        // also do: shift by raw sequence identity, not codon awareness).
+        assert!(result.detail.contains("c.56_58del"), "detail was: {}", result.detail);
     }
 
     #[test]

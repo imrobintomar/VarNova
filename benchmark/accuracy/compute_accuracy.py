@@ -76,6 +76,17 @@ def normalize_cdna_snv(cdna):
     return None
 
 
+def normalize_dup_suffix(cdna):
+    """HGVS dup notation optionally includes the duplicated base(s) for a
+    single-position dup (c.667dupC) — ClinVar's Name field always omits it
+    (c.667dup), VarNova includes it. Both describe the identical change;
+    strip the optional trailing base letters so they compare equal instead
+    of registering as a spurious mismatch (verified: 3,195 of the ClinVar
+    gold-standard HGVS.c mismatches were this exact cosmetic difference,
+    not a real positional or calling disagreement)."""
+    return re.sub(r"dup[ACGT]+$", "dup", cdna)
+
+
 def parse_aachange_set(field):
     """AAChange.refGene: GENE:NM_xxx:exonN:c.XXX:p.YYY, comma-joined per
     transcript. Returns a set of (transcript_without_version, normalized_c.)
@@ -96,7 +107,7 @@ def parse_aachange_set(field):
         if not cdna.startswith("c."):
             continue
         snv = normalize_cdna_snv(cdna)
-        out.add((tx, snv) if snv else (tx, cdna))
+        out.add((tx, snv) if snv else (tx, normalize_dup_suffix(cdna)))
     return out
 
 
@@ -233,7 +244,7 @@ def compare_clinvar_gold(varnova_rows, gold_path, report):
 
         gold_tx = g["Transcript"].split(".")[0]
         gold_snv = normalize_cdna_snv(g["HGVSc"])
-        gold_cdna_key = (gold_tx, gold_snv if gold_snv else g["HGVSc"])
+        gold_cdna_key = (gold_tx, gold_snv if gold_snv else normalize_dup_suffix(g["HGVSc"]))
         if gold_cdna_key in parse_aachange_set(varnova_aachange):
             hgvsc_ok += 1
         elif len(hgvsc_ex) < 20:
