@@ -7,7 +7,7 @@ use rayon::prelude::*;
 
 use varnova_anno::{annotate_filter, annotate_gene, gene::{annotate_gene_thresh, load_mane_select},
                   PhenotypeDb, gene_disease_columns, phenotype::phenotype_score,
-                  classify_acmg, load_pvs1_lof_genes};
+                  classify_acmg, load_pvs1_lof_genes, load_gene_aliases};
 use varnova_io::{build_from_annovar_idx, build_from_txt, load_refgene, DbLookup, MrnaDb, VcfReader};
 use varnova_io::db_versions::check_db_versions;
 
@@ -531,6 +531,23 @@ fn main() -> Result<()> {
             if name.starts_with("PVS1_LOF_genes") && name.ends_with(".txt") {
                 load_pvs1_lof_genes(&path);
                 break 'outer2;
+            }
+        }
+    }
+
+    // Auto-load HGNC gene-symbol aliases — closes the gap where the LOF
+    // gate above would otherwise miss a real LOF gene just because it's
+    // been renamed since the LOF list was built (e.g. AARS->AARS1,
+    // GBA->GBA1). Fail-safe: if not found, alias resolution is simply
+    // skipped (exact-symbol-only matching, the previous behavior).
+    'outer3: for dir in &mane_dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name == "hgnc_complete_set.txt" {
+                load_gene_aliases(&path);
+                break 'outer3;
             }
         }
     }
