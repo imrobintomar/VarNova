@@ -219,6 +219,13 @@ pub struct Annotation {
     pub exonic_func: String,
     /// AAChange.refGene: GENE:NM_xxx:exon1:c.421A>G:p.Thr141Ala (all transcripts, comma-sep)
     pub aa_change_full: String,
+    /// True if this position is within the splicing-detection threshold of
+    /// an exon/intron boundary, even though it's still fully exonic (e.g.
+    /// the last base of an exon). Used to gate ACMG BP7 — a synonymous
+    /// change right at a splice junction can still disrupt splicing, so
+    /// BP7 ("no predicted splice impact") must not fire there even though
+    /// the variant is classified as exonic/synonymous.
+    pub near_splice_boundary: bool,
 
     // ── Legacy fields ─────────────────────────────────────────────────────────
     pub transcript: String,

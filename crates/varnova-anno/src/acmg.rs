@@ -389,20 +389,23 @@ mod tests {
     /// already-set cell just returns Err, which is ignored the same way
     /// the real loader at load_pvs1_lof_genes ignores it).
     fn ensure_test_lof_genes_loaded() {
+        // "OLDNAME" is included from the start (not added later by a
+        // separate call) specifically to avoid a OnceLock race: whichever
+        // test thread's call to .set() wins must already contain
+        // everything every other test needs, since a second .set() call
+        // after the cell is filled is silently ignored.
         let mut set = std::collections::HashSet::new();
         set.insert("LOFGENE".to_string());
+        set.insert("OLDNAME".to_string());
         let _ = PVS1_LOF_GENES.set(set);
     }
 
-    /// Same process-global-OnceLock pattern as ensure_test_lof_genes_loaded:
     /// "RENAMEDGENE" (today's symbol) maps to "OLDNAME" (its symbol when
-    /// the LOF list was built, which only contains "OLDNAME").
+    /// the LOF list was built — present in the LOF set above, but
+    /// "RENAMEDGENE" itself deliberately is not, so a match only succeeds
+    /// via alias resolution).
     fn ensure_test_gene_alias_loaded() {
         ensure_test_lof_genes_loaded();
-        let mut lof_set = std::collections::HashSet::new();
-        lof_set.insert("LOFGENE".to_string());
-        lof_set.insert("OLDNAME".to_string());
-        let _ = PVS1_LOF_GENES.set(lof_set);
         let mut aliases = std::collections::HashMap::new();
         aliases.insert("RENAMEDGENE".to_string(), vec!["OLDNAME".to_string()]);
         let _ = GENE_ALIASES.set(aliases);
@@ -467,6 +470,20 @@ mod tests {
             assert!(!result.criteria.contains(&"PVS1"),
                 "{func:?} in a gene with NO confirmed LOF mechanism must NOT fire PVS1");
         }
+    }
+
+    #[test]
+    fn test_pvs1_fires_via_gene_alias_when_renamed_since_lof_list_was_built() {
+        // HGNC renamed real genes (AARS->AARS1, GBA->GBA1) after the LOF
+        // list was built — confirmed empirically: 108 of 2422 genes with
+        // null variants in a real ClinVar benchmark had exactly this
+        // mismatch. "RENAMEDGENE" here stands in for AARS1-style cases:
+        // not in the LOF set directly, but its alias "OLDNAME" is.
+        ensure_test_gene_alias_loaded();
+        let anno = dummy_anno_with_gene(FuncClass::StopGain, "RENAMEDGENE");
+        let result = classify_acmg(&anno, None, false, None, None, None, None, None, None);
+        assert!(result.criteria.contains(&"PVS1"),
+            "a renamed LOF gene should still fire PVS1 via its known previous symbol");
     }
 
     #[test]

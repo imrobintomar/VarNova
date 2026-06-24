@@ -21,6 +21,7 @@ struct TxAnno {
     gene_detail: String,   // GeneDetail.refGene content for this transcript
     exonic_func: String,   // ExonicFunc.refGene for this transcript
     aa_change:   String,   // full GENE:NM_xxx:exonN:c.xxx:p.xxx for this transcript
+    near_splice_boundary: bool, // see Annotation::near_splice_boundary
 }
 
 // ── Public entry point ────────────────────────────────────────────────────────
@@ -261,6 +262,12 @@ pub fn annotate_gene_thresh(
     let mut aa_parts: Vec<String> = Vec::new();
     let mut best_exonic_func = ".".to_string();
     let mut first_tx = String::new();
+    // Conservative OR-reduction: if ANY contributing transcript places this
+    // position near a splice boundary, treat the whole call as near-
+    // boundary — this only ever SUPPRESSES ACMG BP7 (never escalates
+    // anything toward Pathogenic), so erring toward "true" here is the
+    // safe direction, not an overcautious one.
+    let mut near_splice_boundary = false;
 
     for (gene, tx_id, anno) in &included {
         gene_set.insert(gene.clone());
@@ -274,6 +281,7 @@ pub fn annotate_gene_thresh(
         if !anno.aa_change.is_empty() {
             aa_parts.push(anno.aa_change.clone());
         }
+        near_splice_boundary |= anno.near_splice_boundary;
     }
 
     let gene_str    = gene_set.into_iter().collect::<Vec<_>>().join(",");
@@ -289,6 +297,7 @@ pub fn annotate_gene_thresh(
         gene_detail,
         exonic_func,
         aa_change_full,
+        near_splice_boundary,
         transcript:     first_tx,
         extra:          vec![],
     }
@@ -325,6 +334,7 @@ fn classify_tx(
                 gene_detail: format!("{tx_id}(dist={dist})"),
                 exonic_func: ".".into(),
                 aa_change:   String::new(),
+                near_splice_boundary: false,
             });
         }
         return None;
@@ -337,6 +347,7 @@ fn classify_tx(
                 gene_detail: format!("{tx_id}(dist={dist})"),
                 exonic_func: ".".into(),
                 aa_change:   String::new(),
+                near_splice_boundary: false,
             });
         }
         return None;
@@ -376,6 +387,7 @@ fn classify_tx(
                     gene_detail: format!("{tx_id}"),
                     exonic_func: ".".into(),
                     aa_change:   String::new(),
+                    near_splice_boundary: false,
                 });
             }
 
@@ -387,6 +399,7 @@ fn classify_tx(
                     gene_detail: tx_id.clone(),
                     exonic_func: ".".into(),
                     aa_change:   String::new(),
+                    near_splice_boundary: false,
                 });
             }
             if v_start > tx.cds_end {
@@ -396,11 +409,18 @@ fn classify_tx(
                     gene_detail: tx_id.clone(),
                     exonic_func: ".".into(),
                     aa_change:   String::new(),
+                    near_splice_boundary: false,
                 });
             }
 
-            // coding exon
-            return Some(classify_coding_tx(variant, tx, &tx_id, gene, exon_no, mrna_db));
+            // coding exon — patch in whether this position is within the
+            // splicing-detection threshold of an exon boundary even though
+            // it's fully exonic (e.g. last base of an exon), so ACMG BP7
+            // can refuse to fire on a synonymous change right at a splice
+            // junction (see Annotation::near_splice_boundary doc comment).
+            let mut result = classify_coding_tx(variant, tx, &tx_id, gene, exon_no, mrna_db);
+            result.near_splice_boundary = near_start || near_end;
+            return Some(result);
         }
     }
 
@@ -476,6 +496,7 @@ fn classify_tx(
             gene_detail: splice_detail,
             exonic_func: ".".into(),
             aa_change:   intron_aa_change,
+            near_splice_boundary: true,
         });
     }
 
@@ -488,6 +509,7 @@ fn classify_tx(
         gene_detail: tx_id.clone(),
         exonic_func: ".".into(),
         aa_change:   intron_aa_change,
+        near_splice_boundary: false,
     })
 }
 
@@ -510,6 +532,7 @@ fn classify_coding_tx(
                     return TxAnno {
                         func: exonic.func, gene_detail: String::new(),
                         exonic_func: "unknown".into(), aa_change: "UNKNOWN".into(),
+                        near_splice_boundary: false,
                     };
                 }
                 let hgvs = exonic.detail.splitn(2, ':')
@@ -520,6 +543,7 @@ fn classify_coding_tx(
                     gene_detail: String::new(),
                     exonic_func,
                     aa_change:   format!("{gene}:{tx_id}:exon{exon_no}:{hgvs}"),
+                    near_splice_boundary: false,
                 };
             }
         }
@@ -536,7 +560,7 @@ fn classify_coding_tx(
             (f, ef)
         };
         return TxAnno { func, gene_detail: String::new(), exonic_func,
-            aa_change: format!("{gene}:{tx_id}:exon{exon_no}:.:.") };
+            aa_change: format!("{gene}:{tx_id}:exon{exon_no}:.:."), near_splice_boundary: false };
     }
 
     if variant.ref_al.len() != 1 || variant.alt_al.len() != 1 {
@@ -545,7 +569,7 @@ fn classify_coding_tx(
                    else             { FuncClass::FrameshiftBlockSubstitution };
         let exonic_func = func.as_exonic_str().to_string();
         return TxAnno { func, gene_detail: String::new(), exonic_func,
-            aa_change: format!("{gene}:{tx_id}:exon{exon_no}:.:.")  };
+            aa_change: format!("{gene}:{tx_id}:exon{exon_no}:.:."), near_splice_boundary: false };
     }
 
     // SNV — use mRNA for codon-aware annotation
@@ -555,6 +579,7 @@ fn classify_coding_tx(
                 return TxAnno {
                     func: exonic.func, gene_detail: String::new(),
                     exonic_func: "unknown".into(), aa_change: "UNKNOWN".into(),
+                    near_splice_boundary: false,
                 };
             }
             // exonic.detail = "NM_xxx:c.421A>G;p.Thr141Ala"
@@ -567,6 +592,7 @@ fn classify_coding_tx(
                 gene_detail: String::new(),
                 exonic_func,
                 aa_change,
+                near_splice_boundary: false,
             };
         }
     }
@@ -577,6 +603,7 @@ fn classify_coding_tx(
         gene_detail: String::new(),
         exonic_func: "nonsynonymous SNV".into(),
         aa_change:   format!("{gene}:{tx_id}:exon{exon_no}:.:."),
+        near_splice_boundary: false,
     }
 }
 
