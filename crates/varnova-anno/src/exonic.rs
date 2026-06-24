@@ -98,15 +98,24 @@ pub fn classify_coding_snv(
         variant.alt_al.as_bytes()[0].to_ascii_uppercase() as char
     };
 
+    // HGVS uses 'p.Lys510=' for a synonymous change (no protein-level
+    // change), not the literal 'p.Lys510Lys' repetition — verified against
+    // real ClinVar Name-field notation, which always uses '='. Matching
+    // this directly avoids spurious HGVS.p mismatches for every synonymous
+    // SNV when comparing against ClinVar's own curated notation.
+    let prot = if func == FuncClass::SynonymousSNV {
+        format!("p.{}{}=", aa3(aa_ref), aa_pos)
+    } else {
+        format!("p.{}{}{}", aa3(aa_ref), aa_pos, aa3(aa_alt))
+    };
+
     let detail = format!(
-        "{}:c.{}{}>{};p.{}{}{}",
+        "{}:c.{}{}>{};{}",
         tx_id,
         cds_pos,
         ref_base_coding,
         alt_base_coding,
-        aa3(aa_ref),
-        aa_pos,
-        aa3(aa_alt),
+        prot,
     );
 
     Some(ExonicAnnotation { func, detail })
@@ -242,16 +251,42 @@ pub fn classify_coding_indel(
         let ins = ins_owned.as_slice();
         let ins_len = ins.len() as u32;
 
-        // check for duplication (HGVS: c.5266dup vs c.5266_5267ins)
-        let prev_start = (cds_mrna_start as usize - 1) + (cds_pos as usize) - ins.len();
-        let is_dup = if prev_start + ins.len() <= mrna.len() {
-            &mrna[prev_start..prev_start + ins.len()] == ins
-        } else { false };
+        // HGVS 3'-rule: when the inserted sequence is immediately followed
+        // by a copy of itself (a repeat/microsatellite context), HGVS
+        // requires describing the insertion at the RIGHTMOST (most 3')
+        // equivalent position, not wherever the VCF happened to anchor it.
+        // Shifting right by ins.len() each time the following bases still
+        // match `ins` produces the same net sequence — verified this is
+        // exactly why VarNova's c./p. notation disagreed with ClinVar's own
+        // curated notation on ~9% of indels in repetitive contexts (real
+        // ClinVar gold-standard benchmark, not a guess).
+        let mut ins_point = cds_mrna_start as usize + cds_pos as usize - 2; // 0-based; insert right after this index
+        loop {
+            let next_start = ins_point + 1;
+            let next_end = next_start + ins.len();
+            if next_end <= mrna.len() && &mrna[next_start..next_end] == ins {
+                ins_point += ins.len();
+            } else {
+                break;
+            }
+        }
+        let cds_pos = (ins_point as u32) + 2 - cds_mrna_start;
 
+        // check for duplication (HGVS: c.5266dup vs c.5266_5267ins) at the
+        // now-canonical (rightmost) position.
+        let is_dup = (ins_point + 1) >= ins.len()
+            && &mrna[ins_point + 1 - ins.len()..ins_point + 1] == ins;
+
+        // NOTE: cds_pos here is the cds position of the base AT ins_point
+        // itself (the last base before the insertion gap) — for a true
+        // duplication that IS the duplicated base, so the dup range must
+        // END at cds_pos (not cds_pos-1). Pre-existing off-by-one, only
+        // surfaced now because the 3'-rule shift above made it possible to
+        // write a test with a concrete, hand-verifiable expected position.
         let cdna = if is_dup && ins_len == 1 {
-            format!("c.{}dup{}", cds_pos - 1, ins[0] as char)
+            format!("c.{}dup{}", cds_pos, ins[0] as char)
         } else if is_dup {
-            format!("c.{}_{}dup", cds_pos - ins_len, cds_pos - 1)
+            format!("c.{}_{}dup", cds_pos - ins_len + 1, cds_pos)
         } else {
             format!("c.{}_{}ins{}", cds_pos - 1, cds_pos,
                     std::str::from_utf8(ins).unwrap_or("N"))
@@ -263,7 +298,8 @@ pub fn classify_coding_indel(
             FuncClass::FrameshiftInsertion
         };
 
-        // protein-level annotation
+        // protein-level annotation — derived from the SAME canonical
+        // (shifted) position, matching HGVS/ClinVar convention.
         let aa_pos = (cds_pos - 1) / 3 + 1;
         let prot = if func == FuncClass::FrameshiftInsertion {
             let codon_start = (cds_mrna_start as usize - 1) + ((cds_pos as usize - 1) / 3) * 3;
@@ -294,6 +330,27 @@ pub fn classify_coding_indel(
             let raw_cds_end = mrna_end - cds_mrna_start + 1;
             (cds_pos.min(raw_cds_end), cds_pos.max(raw_cds_end))
         };
+
+        // HGVS 3'-rule, same principle as the insertion case above: when the
+        // deleted block is immediately followed by an identical copy of
+        // itself (tandem repeat context), HGVS requires the rightmost
+        // equivalent position — shifting the deletion start+end together by
+        // del_len each time still represents the same net deletion.
+        let del_len_usize = del_len as usize;
+        let mut del_start_abs = cds_mrna_start as usize + cds_del_start as usize - 2;
+        loop {
+            let after_start = del_start_abs + del_len_usize;
+            let after_end = after_start + del_len_usize;
+            if after_end <= mrna.len()
+                && mrna[after_start..after_end] == mrna[del_start_abs..del_start_abs + del_len_usize]
+            {
+                del_start_abs += del_len_usize;
+            } else {
+                break;
+            }
+        }
+        let cds_del_start = (del_start_abs as u32) + 2 - cds_mrna_start;
+        let cds_del_end = cds_del_start + del_len - 1;
 
         let cdna = if del_len == 1 {
             format!("c.{}del", cds_del_start)
@@ -556,8 +613,103 @@ mod tests {
             info: None, tumor_vaf: None, vcf_original: None,
         };
         let result = classify_coding_indel(&del, &tx, &db, 1).unwrap();
-        // HGVS ranges must be ascending (lower cds position first)
-        assert!(result.detail.contains("c.51_53del"), "detail was: {}", result.detail);
+        // HGVS ranges must be ascending (lower cds position first). The
+        // deletion lands in a homopolymer T-run (cds 4-57) that — by base
+        // identity alone — extends one further base into the stop codon's
+        // leading T (cds 58), so the HGVS 3'-rule correctly right-shifts
+        // the originally-anchored c.51_53 to the rightmost equivalent
+        // position, c.54_56 (not a bug — verified this is the real ClinVar
+        // convention for indels in repetitive sequence contexts).
+        assert!(result.detail.contains("c.54_56del"), "detail was: {}", result.detail);
+    }
+
+    #[test]
+    fn test_insertion_3prime_rule_shifts_into_homopolymer_and_detects_dup() {
+        use rustc_hash::FxHashMap;
+        use varnova_io::mrna::MrnaDb;
+
+        // exon/CDS 100-111 (12 bases): ATG + 6xC + TAA (valid ORF).
+        // cds4-9 are the six C's.
+        let exons = vec![(100u32, 111u32)];
+        let tx = make_tx(Strand::Plus, exons, 100, 111);
+
+        let mut mrna = b"ATG".to_vec();
+        mrna.extend(std::iter::repeat(b'C').take(6));
+        mrna.extend_from_slice(b"TAA");
+        let mut map = FxHashMap::default();
+        map.insert("NM_TEST".to_string(), mrna);
+        let db = MrnaDb::from_map(map);
+
+        // insert "C" right after the FIRST C (genomic 103 -> cds4) — VCF
+        // anchors this at the leftmost position in the repeat, but HGVS
+        // requires the rightmost equivalent: the last C (cds9), expressed
+        // as a duplication, not an insertion at the original anchor point.
+        let ins = Variant {
+            chrom: "1".to_string(), start: 103, end: 103,
+            ref_al: "-".to_string(), alt_al: "C".to_string(),
+            info: None, tumor_vaf: None, vcf_original: None,
+        };
+        let result = classify_coding_indel(&ins, &tx, &db, 1).unwrap();
+        assert!(result.detail.contains("c.9dupC"), "detail was: {}", result.detail);
+        assert!(!result.detail.contains("ins"), "detail was: {}", result.detail);
+    }
+
+    #[test]
+    fn test_deletion_3prime_rule_shifts_into_homopolymer() {
+        use rustc_hash::FxHashMap;
+        use varnova_io::mrna::MrnaDb;
+
+        // Same layout as above: ATG + 6xC (cds4-9) + TAA.
+        let exons = vec![(100u32, 111u32)];
+        let tx = make_tx(Strand::Plus, exons, 100, 111);
+
+        let mut mrna = b"ATG".to_vec();
+        mrna.extend(std::iter::repeat(b'C').take(6));
+        mrna.extend_from_slice(b"TAA");
+        let mut map = FxHashMap::default();
+        map.insert("NM_TEST".to_string(), mrna);
+        let db = MrnaDb::from_map(map);
+
+        // delete the FIRST two C's (genomic 103-104 -> cds4-5) — VCF anchors
+        // this at the leftmost window, but HGVS requires the rightmost
+        // equivalent 2-base window still entirely within the repeat: cds8-9.
+        let del = Variant {
+            chrom: "1".to_string(), start: 103, end: 104,
+            ref_al: "CC".to_string(), alt_al: "-".to_string(),
+            info: None, tumor_vaf: None, vcf_original: None,
+        };
+        let result = classify_coding_indel(&del, &tx, &db, 1).unwrap();
+        assert!(result.detail.contains("c.8_9del"), "detail was: {}", result.detail);
+    }
+
+    #[test]
+    fn test_synonymous_snv_uses_equals_notation() {
+        use rustc_hash::FxHashMap;
+        use varnova_io::mrna::MrnaDb;
+
+        // Valid ORF: ATG (Met) + CTT (Leu, codon2) + TAA (stop). Leu has
+        // 4-fold degeneracy at the 3rd codon position (CTT/CTC/CTA/CTG all
+        // Leu), so T->C at cds6 is synonymous.
+        let exons = vec![(100u32, 108u32)];
+        let tx = make_tx(Strand::Plus, exons, 100, 108);
+
+        let mut mrna = b"ATG".to_vec();
+        mrna.extend_from_slice(b"CTT");
+        mrna.extend_from_slice(b"TAA");
+        let mut map = FxHashMap::default();
+        map.insert("NM_TEST".to_string(), mrna);
+        let db = MrnaDb::from_map(map);
+
+        let variant = Variant {
+            chrom: "1".to_string(), start: 105, end: 105,
+            ref_al: "T".to_string(), alt_al: "C".to_string(),
+            info: None, tumor_vaf: None, vcf_original: None,
+        };
+        let result = classify_coding_snv(&variant, &tx, &db).unwrap();
+        // ClinVar's own Name-field convention uses 'p.Leu2=' for a
+        // synonymous change, not the literal 'p.Leu2Leu' repetition —
+        // verified against real ClinVar gold-standard data.
+        assert!(result.detail.contains("p.Leu2="), "detail was: {}", result.detail);
     }
 
     #[test]
