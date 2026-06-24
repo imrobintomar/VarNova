@@ -394,6 +394,20 @@ mod tests {
         let _ = PVS1_LOF_GENES.set(set);
     }
 
+    /// Same process-global-OnceLock pattern as ensure_test_lof_genes_loaded:
+    /// "RENAMEDGENE" (today's symbol) maps to "OLDNAME" (its symbol when
+    /// the LOF list was built, which only contains "OLDNAME").
+    fn ensure_test_gene_alias_loaded() {
+        ensure_test_lof_genes_loaded();
+        let mut lof_set = std::collections::HashSet::new();
+        lof_set.insert("LOFGENE".to_string());
+        lof_set.insert("OLDNAME".to_string());
+        let _ = PVS1_LOF_GENES.set(lof_set);
+        let mut aliases = std::collections::HashMap::new();
+        aliases.insert("RENAMEDGENE".to_string(), vec!["OLDNAME".to_string()]);
+        let _ = GENE_ALIASES.set(aliases);
+    }
+
     #[test]
     fn test_pm2_skipped_when_no_gnomad_db_loaded() {
         let anno = dummy_anno(FuncClass::Intronic);
