@@ -9,9 +9,11 @@
 //!   PM  = Moderate Pathogenic
 //!   PP  = Supporting Pathogenic
 //!
-//! Implemented: PVS1 (approximate), PM2, PM4, PP3, BA1, BS1, BP4, BP7,
-//! plus a ClinVar-pathogenic override (mislabeled "PS1" in earlier versions
-//! — see comment at that branch).
+//! Implemented: PVS1 (gated by a curated gene-level loss-of-function-
+//! mechanism list — load_pvs1_lof_genes(); never fires if that list isn't
+//! loaded), PM2, PM4, PP3, BA1, BS1, BP4, BP7, plus a ClinVar-pathogenic
+//! override (mislabeled "PS1" in earlier versions — see comment at that
+//! branch).
 //!
 //! NOT implemented (require external curated data this engine doesn't load):
 //!   - True PS1 (same AA change as an established pathogenic variant)
@@ -19,9 +21,60 @@
 //!   - PM5 (novel missense at a residue with a different known pathogenic
 //!     missense) — needs a codon-position-keyed pathogenic-variant database
 //!   - PP2/BP1 (gene-level missense intolerance / truncating-only genes)
+//!   - BP7's splice-impact check is approximate: it fires for any
+//!     synonymous SNV without checking proximity to an exon/intron
+//!     boundary. A synonymous change in the last 1-2 bases of an exon
+//!     could still disrupt splicing; this is a known, documented gap, not
+//!     yet gated the way PVS1 now is.
 //! Callers should not assume full ACMG/AMP coverage from this module.
 
 use varnova_core::types::{Annotation, FuncClass};
+
+// ── PVS1 gene-level LOF-mechanism gate ──────────────────────────────────────────
+
+/// Genes with an established loss-of-function disease mechanism (curated
+/// list — same source InterVar uses: ClinGen/literature-derived
+/// PVS1.LOF.genes). PVS1 ("very strong pathogenic") must NEVER fire just
+/// because a variant is a null variant type — the ACMG/AMP 2015 spec
+/// requires LOF to be a *known* mechanism of disease for that specific
+/// gene first. Without this gate, PVS1 fired on every null variant
+/// regardless of gene — confirmed empirically against a real 95,599-
+/// variant ClinVar gold-standard run cross-checked against InterVar: most
+/// "VarNova=Pathogenic, InterVar=VUS" disagreements were exactly this
+/// pattern (frameshift/nonsense variants in genes with no confirmed LOF
+/// mechanism). Fail-safe default: if this list isn't loaded at all, PVS1
+/// never fires — absence of confirmation must not be treated as
+/// confirmation, the same principle already applied to PM2's gnomad_loaded
+/// handling below.
+static PVS1_LOF_GENES: std::sync::OnceLock<std::collections::HashSet<String>> =
+    std::sync::OnceLock::new();
+
+/// Load the PVS1 LOF-gene list. Called once at startup when the file
+/// exists. One gene symbol per line, no header.
+pub fn load_pvs1_lof_genes(path: &std::path::Path) {
+    if !path.exists() { return; }
+    let mut set = std::collections::HashSet::new();
+    if let Ok(f) = std::fs::File::open(path) {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(f).lines().flatten() {
+            let g = line.trim();
+            if !g.is_empty() {
+                set.insert(g.to_string());
+            }
+        }
+    }
+    log::info!("PVS1 LOF genes: {} loaded", set.len());
+    let _ = PVS1_LOF_GENES.set(set);
+}
+
+/// True if ANY of the (possibly comma-joined, multi-gene-overlap) gene
+/// symbols in `gene_field` has a confirmed LOF disease mechanism.
+fn gene_has_confirmed_lof_mechanism(gene_field: &str) -> bool {
+    match PVS1_LOF_GENES.get() {
+        Some(set) => gene_field.split(',').any(|g| set.contains(g.trim())),
+        None => false,
+    }
+}
 
 // ── Classification result ─────────────────────────────────────────────────────
 
@@ -96,9 +149,13 @@ pub fn classify_acmg(
 
     // ── Pathogenic criteria ───────────────────────────────────────────────────
 
-    // PVS1: null variant in LoF-intolerant gene
+    // PVS1: null variant in a gene with a CONFIRMED loss-of-function
+    // disease mechanism — gated by gene_has_confirmed_lof_mechanism(),
+    // not just the variant's own consequence type. See the static's doc
+    // comment for why this gate exists and what broke without it.
     if matches!(anno.func, FuncClass::FrameshiftInsertion | FuncClass::FrameshiftDeletion |
-                FuncClass::StopGain) && anno.exonic_func != "." {
+                FuncClass::StopGain) && anno.exonic_func != "."
+        && gene_has_confirmed_lof_mechanism(&anno.gene) {
         score += PVS;
         criteria.push("PVS1");
     }
@@ -241,6 +298,10 @@ mod tests {
     use varnova_core::types::Variant;
 
     fn dummy_anno(func: FuncClass) -> Annotation {
+        dummy_anno_with_gene(func, "TEST")
+    }
+
+    fn dummy_anno_with_gene(func: FuncClass, gene: &str) -> Annotation {
         Annotation {
             variant: Variant {
                 chrom: "1".into(), start: 100, end: 100,
@@ -249,13 +310,25 @@ mod tests {
             },
             func: func.clone(),
             func_str: func.as_func_str().to_string(),
-            gene: "TEST".into(),
+            gene: gene.to_string(),
             gene_detail: String::new(),
             exonic_func: func.as_exonic_str().to_string(),
             aa_change_full: String::new(),
             transcript: String::new(),
             extra: vec![],
         }
+    }
+
+    /// PVS1_LOF_GENES is a process-global OnceLock — set it once with a
+    /// known test set ("LOFGENE" confirmed, "TEST"/anything else not).
+    /// Safe to call from every test that needs it regardless of execution
+    /// order: subsequent calls after the first no-op (OnceLock::set on an
+    /// already-set cell just returns Err, which is ignored the same way
+    /// the real loader at load_pvs1_lof_genes ignores it).
+    fn ensure_test_lof_genes_loaded() {
+        let mut set = std::collections::HashSet::new();
+        set.insert("LOFGENE".to_string());
+        let _ = PVS1_LOF_GENES.set(set);
     }
 
     #[test]
@@ -290,23 +363,45 @@ mod tests {
     // ════════════════════════════════════════════════════════════════════
 
     #[test]
-    fn test_pvs1_fires_only_on_null_variant_types() {
+    fn test_pvs1_fires_on_null_variant_types_only_in_a_confirmed_lof_gene() {
+        ensure_test_lof_genes_loaded();
         for func in [FuncClass::FrameshiftInsertion, FuncClass::FrameshiftDeletion, FuncClass::StopGain] {
-            let anno = dummy_anno(func.clone());
+            let anno = dummy_anno_with_gene(func.clone(), "LOFGENE");
             let result = classify_acmg(&anno, None, false, None, None, None, None, None, None);
-            assert!(result.criteria.contains(&"PVS1"), "{func:?} should fire PVS1");
+            assert!(result.criteria.contains(&"PVS1"), "{func:?} in a confirmed-LOF gene should fire PVS1");
         }
     }
 
     #[test]
-    fn test_pvs1_never_fires_on_non_null_variant_types() {
+    fn test_pvs1_never_fires_in_a_gene_without_confirmed_lof_mechanism() {
+        // Critical safety property: PVS1 is "very strong pathogenic" — the
+        // ACMG/AMP spec requires LOF to be an established disease
+        // mechanism for THIS gene, not just that the variant is a null
+        // type. Confirmed empirically: without this gate, PVS1 fired on
+        // every null variant regardless of gene, and a real 95,599-variant
+        // ClinVar-vs-InterVar comparison showed this was the dominant
+        // cause of VarNova over-calling "Pathogenic" where InterVar
+        // (which does gate on a curated LOF gene list) correctly deferred
+        // to VUS.
+        ensure_test_lof_genes_loaded();
+        for func in [FuncClass::FrameshiftInsertion, FuncClass::FrameshiftDeletion, FuncClass::StopGain] {
+            let anno = dummy_anno_with_gene(func.clone(), "NOT_A_LOF_GENE");
+            let result = classify_acmg(&anno, None, false, None, None, None, None, None, None);
+            assert!(!result.criteria.contains(&"PVS1"),
+                "{func:?} in a gene with NO confirmed LOF mechanism must NOT fire PVS1");
+        }
+    }
+
+    #[test]
+    fn test_pvs1_never_fires_on_non_null_variant_types_even_in_a_lof_gene() {
         // Critical safety property: PVS1 is "very strong pathogenic" — it
-        // must never fire on a missense, synonymous, or in-frame change.
-        // A false PVS1 firing is exactly the kind of mistake that could
-        // wrongly escalate a benign variant toward "Pathogenic".
+        // must never fire on a missense, synonymous, or in-frame change,
+        // even in a gene that DOES have a confirmed LOF mechanism (the
+        // variant's own consequence type still has to be a null type).
+        ensure_test_lof_genes_loaded();
         for func in [FuncClass::NonsynonymousSNV, FuncClass::SynonymousSNV,
                      FuncClass::NonframeshiftInsertion, FuncClass::StopLoss] {
-            let anno = dummy_anno(func.clone());
+            let anno = dummy_anno_with_gene(func.clone(), "LOFGENE");
             let result = classify_acmg(&anno, None, false, None, None, None, None, None, None);
             assert!(!result.criteria.contains(&"PVS1"), "{func:?} must NOT fire PVS1");
         }

@@ -7,7 +7,7 @@ use rayon::prelude::*;
 
 use varnova_anno::{annotate_filter, annotate_gene, gene::{annotate_gene_thresh, load_mane_select},
                   PhenotypeDb, gene_disease_columns, phenotype::phenotype_score,
-                  classify_acmg};
+                  classify_acmg, load_pvs1_lof_genes};
 use varnova_io::{build_from_annovar_idx, build_from_txt, load_refgene, DbLookup, MrnaDb, VcfReader};
 use varnova_io::db_versions::check_db_versions;
 
@@ -513,6 +513,24 @@ fn main() -> Result<()> {
             if name.starts_with("MANE.GRCh38.") && name.ends_with(".summary.txt") {
                 load_mane_select(&path);
                 break 'outer;
+            }
+        }
+    }
+
+    // Auto-load the PVS1 LOF-gene gate the same way — PVS1 ("very strong
+    // pathogenic") must never fire just because a variant is a null type;
+    // ACMG/AMP requires LOF to be a confirmed disease mechanism for that
+    // specific gene. Fail-safe: if this file isn't found, PVS1 simply
+    // never fires (load_pvs1_lof_genes's own default), rather than firing
+    // unconditionally the way it did before this gate existed.
+    'outer2: for dir in &mane_dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.starts_with("PVS1_LOF_genes") && name.ends_with(".txt") {
+                load_pvs1_lof_genes(&path);
+                break 'outer2;
             }
         }
     }

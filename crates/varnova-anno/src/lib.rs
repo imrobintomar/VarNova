@@ -5,7 +5,7 @@ pub mod gene;
 pub mod phenotype;
 pub mod region;
 
-pub use acmg::{classify_acmg, AcmgClass, AcmgResult, parse_score};
+pub use acmg::{classify_acmg, AcmgClass, AcmgResult, parse_score, load_pvs1_lof_genes};
 pub use gene::annotate_gene;
 pub use filter::{annotate_filter, FilterResult};
 pub use phenotype::{PhenotypeDb, gene_disease_columns};
