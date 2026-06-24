@@ -137,7 +137,7 @@ pub fn annotate_gene_thresh(
     });
 
     if transcripts.is_empty() {
-        return intergenic(variant);
+        return intergenic(variant, index);
     }
 
     // Annotate every overlapping transcript. mRNA (codon-aware classification)
@@ -165,7 +165,7 @@ pub fn annotate_gene_thresh(
     }
 
     if classified.is_empty() {
-        return intergenic(variant);
+        return intergenic(variant, index);
     }
 
     // Level 1: each gene's OWN best classification, using FuncClass's normal
@@ -500,13 +500,27 @@ fn classify_coding_tx(
 
 // ── Intergenic ────────────────────────────────────────────────────────────────
 
-fn intergenic(variant: &Variant) -> Annotation {
+fn intergenic(variant: &Variant, index: &GenomeIndex) -> Annotation {
+    let (left, right) = index.nearest_flanking(&variant.chrom, variant.start);
+    let mut genes = Vec::new();
+    let mut dists = Vec::new();
+    if let Some(tx) = left {
+        genes.push(tx.gene.clone());
+        dists.push(format!("dist={}", variant.start - tx.tx_end));
+    }
+    if let Some(tx) = right {
+        genes.push(tx.gene.clone());
+        dists.push(format!("dist={}", tx.tx_start - variant.start));
+    }
+    let gene = if genes.is_empty() { "NONE".to_string() } else { genes.join(",") };
+    let gene_detail = dists.join(";");
+
     Annotation {
         variant:        variant.clone(),
         func:           FuncClass::Intergenic,
         func_str:       "intergenic".into(),
-        gene:           "NONE".into(),
-        gene_detail:    String::new(),
+        gene,
+        gene_detail,
         exonic_func:    ".".into(),
         aa_change_full: String::new(),
         transcript:     String::new(),
@@ -708,6 +722,38 @@ mod tests {
         let index = make_index();
         let anno = annotate_gene(&snv("17", 9000, "A", "T"), &index, None);
         assert_eq!(anno.func, FuncClass::Intergenic);
+    }
+
+    #[test]
+    fn test_intergenic_reports_nearest_flanking_genes_not_none() {
+        // ANNOVAR always reports the two nearest flanking genes for a truly
+        // intergenic variant, however far away — verified against real
+        // output: chr1:783006, ~4.4kb/34kb from LOC100288069/FAM87B, gets
+        // "LOC100288069,FAM87B" with "dist=4372;dist=34365", not "NONE".
+        // Without this, Gene.refGene concordance on WGS data (lots of
+        // far-intergenic variants) crashes to ~46% even though Func/
+        // ExonicFunc stay >99% — confirmed on real GIAB HG001/HG002 runs.
+        let tx_left = Transcript {
+            name: "NM_LEFT#1#99".to_string(), gene: "LEFTGENE".to_string(),
+            chrom: "1".to_string(), strand: Strand::Plus,
+            tx_start: 1000, tx_end: 2000, cds_start: 1000, cds_end: 2000,
+            exons: vec![(1000, 2000)], cds_len: 1000, mrna_len: 1000,
+        };
+        let tx_right = Transcript {
+            name: "NM_RIGHT#1#99".to_string(), gene: "RIGHTGENE".to_string(),
+            chrom: "1".to_string(), strand: Strand::Plus,
+            tx_start: 50_000, tx_end: 51_000, cds_start: 50_000, cds_end: 51_000,
+            exons: vec![(50_000, 51_000)], cds_len: 1000, mrna_len: 1000,
+        };
+        let index = GenomeIndex::build(vec![tx_left, tx_right]);
+
+        // Position 20000 — 18kb right of LEFTGENE's end, 30kb left of
+        // RIGHTGENE's start, far beyond the 1000bp upstream/downstream
+        // threshold on either side, so this must fall through to intergenic.
+        let anno = annotate_gene(&snv("1", 20_000, "A", "T"), &index, None);
+        assert_eq!(anno.func, FuncClass::Intergenic);
+        assert_eq!(anno.gene, "LEFTGENE,RIGHTGENE");
+        assert_eq!(anno.gene_detail, "dist=18000;dist=30000");
     }
 
     #[test]

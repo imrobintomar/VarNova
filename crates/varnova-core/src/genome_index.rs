@@ -49,6 +49,33 @@ impl GenomeIndex {
             .collect()
     }
 
+    /// Find the nearest transcript on each side of `pos` for a truly
+    /// intergenic variant — ANNOVAR always reports the two nearest flanking
+    /// genes in Gene.refGene for an intergenic call, regardless of distance
+    /// (verified against real output: a variant 34kb from the nearest gene
+    /// still gets that gene's name + "dist=34365", not "NONE"). `query()`
+    /// only returns transcripts overlapping a bounded window, so plain
+    /// overlap lookups miss this — widen the search radius progressively
+    /// instead of scanning the whole chromosome up front.
+    pub fn nearest_flanking(&self, chrom: &str, pos: u32) -> (Option<&Transcript>, Option<&Transcript>) {
+        const RADII: [u32; 5] = [10_000, 100_000, 1_000_000, 10_000_000, 50_000_000];
+        let mut left: Option<&Transcript> = None;
+        let mut right: Option<&Transcript> = None;
+        for &r in &RADII {
+            if left.is_some() && right.is_some() {
+                break;
+            }
+            let candidates = self.query(chrom, pos.saturating_sub(r), pos.saturating_add(r));
+            if left.is_none() {
+                left = candidates.iter().filter(|t| t.tx_end < pos).max_by_key(|t| t.tx_end).copied();
+            }
+            if right.is_none() {
+                right = candidates.iter().filter(|t| t.tx_start > pos).min_by_key(|t| t.tx_start).copied();
+            }
+        }
+        (left, right)
+    }
+
     pub fn transcript_count(&self) -> usize {
         self.transcripts.len()
     }

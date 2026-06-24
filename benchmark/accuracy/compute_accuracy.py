@@ -100,6 +100,143 @@ def parse_aachange_set(field):
     return out
 
 
+def parse_hgvsp_set(field):
+    """Same transcript-level pairing as parse_aachange_set, but keeps the
+    protein-level p. notation instead of the cDNA change — VarNova already
+    emits 3-letter-code/Ter/fs protein notation matching ClinVar's own
+    convention (verified: VarNova 'p.Gln1406fs' / 'p.Arg1671Ter' style is
+    the same style ClinVar's variant_summary.txt Name field uses), so this
+    needs no separate normalization step the way AAChange's c. notation did."""
+    out = set()
+    if not field or field == ".":
+        return out
+    for entry in field.split(","):
+        parts = entry.split(":")
+        if len(parts) < 5:
+            continue
+        tx = parts[1].split(".")[0]
+        p = parts[4]
+        if p.startswith("p."):
+            out.add((tx, p))
+    return out
+
+
+def clinvar_gold_join_key(chrom, pos, ref, alt):
+    """ClinVar's variant_summary.txt gives raw VCF-anchor-style Ref/Alt
+    (e.g. G->GGGGCC), but VarNova's own output strips the anchor base for
+    simple indels (Ref=-, Alt=GGGCC) the same way ANNOVAR's avinput
+    conversion does — verified against real output for both an insertion
+    (chr1:1040717 G>GGGGCC -> pos unchanged, Ref=-, Alt=GGGCC) and a
+    deletion (chr1:1041678 CGCT...>C -> pos+1, Ref=GCT..., Alt=-). Complex
+    delins/substitutions where ref/alt don't share a simple single-base
+    anchor pass through unchanged — verified VarNova does the same."""
+    pos = int(pos)
+    if len(ref) == 1 and len(alt) > 1 and alt.startswith(ref):
+        return (chrom, pos, "-", alt[1:])
+    if len(alt) == 1 and len(ref) > 1 and ref.startswith(alt):
+        return (chrom, pos + 1, ref[1:], "-")
+    return (chrom, pos, ref, alt)
+
+
+def load_clinvar_gold(path):
+    """Load the ClinVar gold-standard truth table built from NCBI's
+    variant_summary.txt (GRCh38, Pathogenic/Likely_pathogenic, restricted to
+    practice-guideline/expert-panel/multiple-submitters-no-conflicts review
+    status) — keyed using the same anchor-stripped convention VarNova's own
+    output uses, so lookups join directly without re-deriving it per query."""
+    gold = {}
+    with open(path) as f:
+        reader = csv.DictReader(f, delimiter="\t")
+        for row in reader:
+            chrom = normalize_chrom(row["Chrom"])
+            key = clinvar_gold_join_key(chrom, row["Pos"], row["Ref"], row["Alt"])
+            gold[key] = row
+    return gold
+
+
+def compare_clinvar_gold(varnova_rows, gold_path, report):
+    """Section 3 — accuracy against ClinVar's OWN curated Gene/HGVS.c/
+    HGVS.p/Transcript fields, not another annotation tool's output. This is
+    the strongest accuracy claim available here: an external curated
+    reference rather than a tool-vs-tool concordance number (see
+    feedback_no_ground_truth — still not infallible: ClinVar submitters can
+    choose a different valid transcript than VarNova does, which is why
+    transcript selection is reported separately from cDNA/protein accuracy
+    rather than folded into one pass/fail number)."""
+    report.append("")
+    report.append("=" * 70)
+    report.append("Section 3 — Accuracy against ClinVar gold-standard "
+                   "(Pathogenic/Likely_pathogenic, high-confidence review status)")
+    report.append("=" * 70)
+
+    gold = load_clinvar_gold(gold_path)
+    report.append(f"Gold-standard variants: {len(gold)}")
+
+    n = 0
+    gene_ok = hgvsc_ok = hgvsp_ok = hgvsp_n = transcript_ok = 0
+    gene_ex, hgvsc_ex, hgvsp_ex = [], [], []
+
+    for v in varnova_rows:
+        try:
+            key = clinvar_gold_join_key(v.get("Chr", ""), v.get("Start", "0"),
+                                         v.get("Ref", ""), v.get("Alt", ""))
+        except (ValueError, TypeError):
+            continue
+        g = gold.get(key)
+        if g is None:
+            continue
+        n += 1
+
+        locus = f"{v.get('Chr')}:{v.get('Start')} {v.get('Ref')}>{v.get('Alt')}"
+        varnova_aachange = v.get("AAChange.refGene", ".")
+
+        gold_gene = g["Gene"]
+        if gold_gene in parse_gene_set(v.get("Gene.refGene", ".")):
+            gene_ok += 1
+        elif len(gene_ex) < 20:
+            gene_ex.append(f"  {locus}  clinvar='{gold_gene}' varnova='{v.get('Gene.refGene', '.')}'")
+
+        gold_tx = g["Transcript"].split(".")[0]
+        gold_snv = normalize_cdna_snv(g["HGVSc"])
+        gold_cdna_key = (gold_tx, gold_snv if gold_snv else g["HGVSc"])
+        if gold_cdna_key in parse_aachange_set(varnova_aachange):
+            hgvsc_ok += 1
+        elif len(hgvsc_ex) < 20:
+            hgvsc_ex.append(f"  {locus}  clinvar='{gold_tx}:{g['HGVSc']}' varnova='{varnova_aachange}'")
+
+        if g["HGVSp"] != "p.":
+            hgvsp_n += 1
+            if (gold_tx, g["HGVSp"]) in parse_hgvsp_set(varnova_aachange):
+                hgvsp_ok += 1
+            elif len(hgvsp_ex) < 20:
+                hgvsp_ex.append(f"  {locus}  clinvar='{gold_tx}:{g['HGVSp']}' varnova='{varnova_aachange}'")
+
+        # Transcript selection: did VarNova's call use the SAME transcript
+        # ClinVar's submitter referenced — independent of whether the change
+        # itself matched (a different valid isoform isn't necessarily wrong).
+        varnova_txs = {tx for tx, _ in parse_aachange_set(varnova_aachange)}
+        if gold_tx in varnova_txs:
+            transcript_ok += 1
+
+    report.append(f"Rows matched by locus (Chr:Pos:Ref:Alt, anchor-normalized): {n}")
+    if n:
+        report.append(f"  Gene accuracy:        {100.0*gene_ok/n:.3f}% ({gene_ok}/{n})")
+        report.append(f"  HGVS.c accuracy:      {100.0*hgvsc_ok/n:.3f}% ({hgvsc_ok}/{n})")
+        if hgvsp_n:
+            report.append(f"  HGVS.p accuracy:      {100.0*hgvsp_ok/hgvsp_n:.3f}% ({hgvsp_ok}/{hgvsp_n})")
+        report.append(f"  Transcript selection: {100.0*transcript_ok/n:.3f}% ({transcript_ok}/{n}) "
+                       f"— uses the SAME transcript ClinVar's submitter referenced")
+    if gene_ex:
+        report.append("-- Gene disagreements (up to 20) --")
+        report.extend(gene_ex)
+    if hgvsc_ex:
+        report.append("-- HGVS.c disagreements (up to 20) --")
+        report.extend(hgvsc_ex)
+    if hgvsp_ex:
+        report.append("-- HGVS.p disagreements (up to 20) --")
+        report.extend(hgvsp_ex)
+
+
 def parse_gene_set(field):
     """Gene.refGene: ANNOVAR joins genuinely distinct overlapping/flanking
     genes with ';' (e.g. "MIR200A;MIR200B"), VarNova joins them with ','
@@ -447,6 +584,9 @@ def main():
     ap.add_argument("--full-annotated",
                      help="optional — output of `varnova table` with a ClinVar filter-db, "
                           "enables the ClinVar clinical-validation section")
+    ap.add_argument("--clinvar-gold",
+                     help="optional — clinvar_gold_truth.tsv (Chrom/Pos/Ref/Alt/Gene/Transcript/"
+                          "HGVSc/HGVSp), enables the ClinVar gold-standard accuracy section")
     ap.add_argument("--out-dir", default=".")
     ap.add_argument("--threshold", type=float, default=CONCORDANCE_THRESHOLD)
     args = ap.parse_args()
@@ -462,6 +602,9 @@ def main():
 
     if args.full_annotated:
         compare_clinvar(args.full_annotated, report)
+
+    if args.clinvar_gold:
+        compare_clinvar_gold(varnova_rows, args.clinvar_gold, report)
 
     text = "\n".join(report)
     print(text)
