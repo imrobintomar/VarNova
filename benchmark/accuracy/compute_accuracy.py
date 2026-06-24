@@ -100,13 +100,47 @@ def parse_aachange_set(field):
     return out
 
 
+_AA_1TO3 = {
+    'A': 'Ala', 'R': 'Arg', 'N': 'Asn', 'D': 'Asp', 'C': 'Cys', 'Q': 'Gln',
+    'E': 'Glu', 'G': 'Gly', 'H': 'His', 'I': 'Ile', 'L': 'Leu', 'K': 'Lys',
+    'M': 'Met', 'F': 'Phe', 'P': 'Pro', 'S': 'Ser', 'T': 'Thr', 'W': 'Trp',
+    'Y': 'Tyr', 'V': 'Val', 'X': 'Ter', '*': 'Ter',
+}
+
+
+def normalize_hgvsp(p):
+    """Normalize HGVS.p across tool conventions before comparing: ANNOVAR
+    uses 1-letter AA codes + 'X' for stop + 'fs*NN' frameshift offset (e.g.
+    p.S194Gfs*60); VarNova/ClinVar use 3-letter codes + 'Ter' + bare 'fs'
+    (e.g. p.Ser194fs). Returns a comparable (pos, aa_from, aa_to_or_'fs')
+    tuple for simple substitution/stop/frameshift changes — the vast
+    majority of cases — or None for anything more complex (range/delins),
+    which falls back to raw-string comparison instead."""
+    if not p or not p.startswith("p."):
+        return None
+    body = p[2:]
+    m = re.match(r'^([A-Za-z]{1,3})(\d+)[A-Za-z*]*fs', body)
+    if m:
+        aa, pos = m.group(1), m.group(2)
+        aa3 = _AA_1TO3.get(aa.upper(), aa) if len(aa) == 1 else aa
+        return (pos, aa3, "fs")
+    m = re.match(r'^([A-Za-z]{1,3})(\d+)([A-Za-z*]{1,3})$', body)
+    if m:
+        aa1, pos, aa2 = m.group(1), m.group(2), m.group(3)
+        aa1_3 = _AA_1TO3.get(aa1.upper(), aa1) if len(aa1) == 1 else aa1
+        if aa2 == "*" or aa2.upper() == "X":
+            aa2_3 = "Ter"
+        else:
+            aa2_3 = _AA_1TO3.get(aa2.upper(), aa2) if len(aa2) == 1 else aa2
+        return (pos, aa1_3, aa2_3)
+    return None
+
+
 def parse_hgvsp_set(field):
     """Same transcript-level pairing as parse_aachange_set, but keeps the
-    protein-level p. notation instead of the cDNA change — VarNova already
-    emits 3-letter-code/Ter/fs protein notation matching ClinVar's own
-    convention (verified: VarNova 'p.Gln1406fs' / 'p.Arg1671Ter' style is
-    the same style ClinVar's variant_summary.txt Name field uses), so this
-    needs no separate normalization step the way AAChange's c. notation did."""
+    protein-level p. notation instead of the cDNA change, normalized via
+    normalize_hgvsp() so 1-letter/3-letter and X/Ter/fs*N convention
+    differences across tools don't register as spurious mismatches."""
     out = set()
     if not field or field == ".":
         return out
@@ -117,7 +151,8 @@ def parse_hgvsp_set(field):
         tx = parts[1].split(".")[0]
         p = parts[4]
         if p.startswith("p."):
-            out.add((tx, p))
+            norm = normalize_hgvsp(p)
+            out.add((tx, norm if norm else p))
     return out
 
 
@@ -206,7 +241,9 @@ def compare_clinvar_gold(varnova_rows, gold_path, report):
 
         if g["HGVSp"] != "p.":
             hgvsp_n += 1
-            if (gold_tx, g["HGVSp"]) in parse_hgvsp_set(varnova_aachange):
+            gold_p_norm = normalize_hgvsp(g["HGVSp"])
+            gold_p_key = (gold_tx, gold_p_norm if gold_p_norm else g["HGVSp"])
+            if gold_p_key in parse_hgvsp_set(varnova_aachange):
                 hgvsp_ok += 1
             elif len(hgvsp_ex) < 20:
                 hgvsp_ex.append(f"  {locus}  clinvar='{gold_tx}:{g['HGVSp']}' varnova='{varnova_aachange}'")
