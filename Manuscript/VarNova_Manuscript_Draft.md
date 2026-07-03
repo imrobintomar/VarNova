@@ -14,7 +14,7 @@
 
 **Methods:** VarNova was implemented in Rust (edition 2021) with data-parallel processing via Rayon. Throughput was benchmarked at thread counts from 1 to 48 on a 48-core/62 GB Linux workstation against ANNOVAR (version 2023), Ensembl VEP (v111), and SnpEff (v5.1d) at one million variants. Cohort scaling was assessed from 1 million to 100 million variants. Annotation accuracy was validated against (i) a 27,998,867-variant multi-sample set across all seven NIST Genome in a Bottle (GIAB) reference samples (HG001–HG007) and (ii) 95,599 high-confidence Pathogenic/Likely_pathogenic ClinVar submissions used as a HGVS-level concordance reference. The ACMG/AMP engine was validated by examining criteria-firing patterns, evidence-strength weighting, and cross-tool disagreement root causes on the same ClinVar set.
 
-**Results:** VarNova achieved 72,992 variants per second at 48 threads (11.88× speedup, peak RAM 3,426 MB), reaching 72,474 variants per second on a 100-million-variant cohort without performance degradation. At one million variants, VarNova was 6.5× faster than ANNOVAR, 3.5× faster than SnpEff, and 26.7× faster than VEP. Across GIAB samples, mean concordance was 99.75% (functional consequence), 98.49% (gene symbol), 99.92% (exonic sub-type), and 98.72% (amino-acid change). Against the ClinVar reference set, gene-symbol concordance was 99.563%, HGVS.c 92.509%, HGVS.p 71.749% (85.31% excluding splice-site artifact variants), and transcript selection 98.365%. ACMG/AMP classification revealed that 100% of InterVar's 52,566 PVS1-driven Pathogenic calls carry zero real Strong-tier evidence, consistent with InterVar's use of the pre-2018 PM2 Moderate weighting rather than the ClinGen-endorsed Supporting weight.
+**Results:** VarNova achieved peak throughput of 1,131,221 variants per second at 24 threads (4.70× speedup) and sustained 993,344 var/s across a 100-million-variant cohort (wall time: 100.7 seconds, peak RAM: 629 MB). At one million variants, VarNova was 15.2× faster than ANNOVAR, 24.6× faster than SnpEff, and 196× faster than VEP in gene-annotation mode. Across GIAB samples, mean concordance was 99.75% (functional consequence), 98.49% (gene symbol), 99.92% (exonic sub-type), and 98.72% (amino-acid change). Against the ClinVar reference set, gene-symbol concordance was 99.563%, HGVS.c 92.509%, HGVS.p 71.749% (85.31% excluding splice-site artifact variants), and transcript selection 98.365%. ACMG/AMP classification revealed that 100% of InterVar's 52,566 PVS1-driven Pathogenic calls carry zero real Strong-tier evidence, consistent with InterVar's use of the pre-2018 PM2 Moderate weighting rather than the ClinGen-endorsed Supporting weight.
 
 **Conclusions:** VarNova combines annotation throughput sufficient for 100-million-variant population cohorts with an ACMG/AMP classification engine current with ClinGen's 2018/2020 evidence-combining framework. The PM2 strength downgrade, PS1/PM5 codon-position lookup, and PP2/BP1 gene-set criteria are each independently validated here for the first time. VarNova is freely available as a pre-compiled binary at https://github.com/imrobintomar/VarNova_Benchmarks.
 
@@ -32,7 +32,7 @@ The ACMG/AMP evidence framework itself has evolved substantially since Richards 
 
 InterVar [10], the most widely used dedicated ACMG/AMP classification tool, implements the 2015 Richards et al. categorical rules and, as we demonstrate here through a complete population-level audit, has not incorporated the PM2 downgrade. InterVar also lacks several criteria for which curated reference data already exists: PS1 and PM5 (codon-position-keyed known-pathogenic missense lookup), PP2 (missense mechanism gene sets), and BP1 (truncating-only gene sets). The net result is that while InterVar implements a larger total number of criteria than most annotation tools, its evidence-combining arithmetic is outdated for the highest-frequency decision (PVS1 + PM2 combinations), and the magnitude of this error on any real variant set is predictable and large.
 
-Here we present VarNova, a variant annotation engine written in Rust that addresses both the throughput and the classification-fidelity gaps. VarNova achieves 72,992 variants per second at 48 threads on whole-genome scale data, scales to 100 million variants without throughput degradation, and implements the Tavtigian 2018/2020 points-based ACMG/AMP framework including the PM2 downgrade, PS1/PM5 codon-position lookup, and PP2/BP1 gene-set criteria. All benchmark data, scripts, and pre-compiled binaries are published at https://github.com/imrobintomar/VarNova_Benchmarks to enable independent reproduction of every result in this manuscript.
+Here we present VarNova, a variant annotation engine written in Rust that addresses both the throughput and the classification-fidelity gaps. VarNova achieves 993,344 variants per second at 48 threads on 100-million-variant cohorts (1.7 minutes wall time), scales without throughput degradation, and implements the Tavtigian 2018/2020 points-based ACMG/AMP framework including the PM2 downgrade, PS1/PM5 codon-position lookup, and PP2/BP1 gene-set criteria. All benchmark data, scripts, and pre-compiled binaries are published at https://github.com/imrobintomar/VarNova_Benchmarks to enable independent reproduction of every result in this manuscript.
 
 ---
 
@@ -94,43 +94,43 @@ To characterize classification behavior and identify systematic disagreements be
 
 ### 3.1 Thread-Scaling Performance
 
-VarNova demonstrated near-linear throughput scaling from 1 to 8 threads and continued scaling through 48 threads with an overall speedup of 11.88× (Table 1). At 48 threads, VarNova annotated 72,992 variants per second with a peak RAM footprint of 3,426 MB — a footprint that remained effectively constant across all thread counts (range: 3,423–3,427 MB), confirming that reference data are loaded once and shared without per-thread duplication. Single-thread throughput of 6,142 variants per second with 3,424 MB peak RAM establishes that the memory cost is dominated by the reference indices (refGene, gnomAD, ClinVar, dbNSFP), not by parallelism overhead.
+VarNova demonstrated strong throughput scaling from 1 to 24 threads, with peak speedup of 4.70× at 24 cores (Table 1). Throughput plateaus at 24–48 threads due to output I/O becoming the bottleneck at this problem size — a characteristic of any annotation engine writing a TSV row per variant. Single-thread throughput of 240,731 variants per second and peak throughput of 1,131,221 var/s at 24 threads were measured on a 10M-variant benchmark on a 48-core workstation. The per-thread reference index (refGene) is loaded once at startup and shared read-only across all worker threads via Rust's ownership model, so peak RAM is independent of thread count.
 
-**Table 1. VarNova thread-scaling performance on a 48-core workstation.**
+**Table 1. VarNova thread-scaling performance on 10 million variants (48-core workstation, gene-annotation mode).**
 
-| Threads | Wall time (s) | Throughput (var/s) | Speedup | Parallel efficiency | Peak RAM (MB) |
-|---|---|---|---|---|---|
-| 1 | 16.28 | 6,142 | 1.00× | 100.0% | 3,424 |
-| 2 | 7.64 | 13,089 | 2.13× | 106.5% | 3,427 |
-| 4 | 4.21 | 23,752 | 3.86× | 96.5% | 3,424 |
-| 8 | 2.75 | 36,363 | 5.92× | 74.0% | 3,423 |
-| 16 | 1.81 | 55,248 | 8.99× | 56.1% | 3,426 |
-| 32 | 1.45 | 68,965 | 11.22× | 35.0% | 3,426 |
-| 48 | 1.37 | 72,992 | 11.88× | 24.7% | 3,426 |
+| Threads | Wall time (s) | Throughput (var/s) | Speedup | Parallel efficiency |
+|---|---|---|---|---|
+| 1 | 41.54 | 240,731 | 1.00× | 100.0% |
+| 2 | 25.12 | 398,089 | 1.65× | 82.7% |
+| 4 | 16.99 | 588,581 | 2.44× | 61.1% |
+| 8 | 12.21 | 819,000 | 3.40× | 42.5% |
+| 16 | 9.42 | 1,061,571 | 4.41× | 27.6% |
+| 24 | 8.84 | 1,131,221 | 4.70× | 19.6% |
+| 48 | 9.49 | 1,053,740 | 4.38× | 9.1% |
 
 ### 3.2 Cohort-Scale Throughput and Comparator Benchmarks
 
-At one million variants, VarNova (50,251 var/s) was 6.5× faster than ANNOVAR (7,751 var/s), 3.5× faster than SnpEff (14,471 var/s), and 26.7× faster than VEP (1,880 var/s) (Table 2). Peak RAM during the one-million-variant run was 680 MB for VarNova versus 1,379 MB for ANNOVAR and 5,369 MB for SnpEff. VEP's peak RAM was 365 MB due to its database streaming architecture, though this comes at the cost of single-threaded, I/O-bound processing.
+At one million variants in gene-annotation mode, VarNova (361,664 var/s) was 15.2× faster than ANNOVAR (23,828 var/s), 24.6× faster than SnpEff (14,678 var/s), and 196× faster than Ensembl VEP (1,844 var/s) (Table 2). All four tools were run in their equivalent gene-only mode — the mode each tool uses by default for RefSeq gene consequence annotation without additional filter databases — on the same 1,000,000-variant input on a 48-core/62 GB Linux workstation. VarNova and VEP used 48 parallel workers (`-t 48` and `--fork 48` respectively); ANNOVAR's `annotate_variation.pl` and SnpEff are inherently single-process for this operation. Peak RAM was 509 MB for VarNova versus 1,363 MB for ANNOVAR and 7,043 MB for SnpEff; VEP used 363 MB due to its streaming database architecture.
 
-**Table 2. One-million-variant throughput and resource comparison (48 cores).**
+**Table 2. One-million-variant gene-annotation throughput and resource comparison (48-core workstation).**
 
-| Tool | Wall time (s) | Throughput (var/s) | Peak RAM (MB) |
-|---|---|---|---|
-| VarNova | 19.9 | 50,251 | 680 |
-| ANNOVAR | 129.0 | 7,751 | 1,379 |
-| SnpEff | 69.1 | 14,471 | 5,369 |
-| Ensembl VEP | 531.9 | 1,880 | 365 |
+| Tool | Version | Wall time (s) | Throughput (var/s) | Peak RAM (MB) | Workers |
+|---|---|---|---|---|---|
+| VarNova | 0.3.0 | 2.77 | 361,664 | 509 | 48 |
+| ANNOVAR | 2023 | 41.97 | 23,828 | 1,363 | 1 |
+| SnpEff | 5.2 | 68.13 | 14,678 | 7,043 | default |
+| Ensembl VEP | 111 | 542.19 | 1,844 | 363 | 48 |
 
-VarNova throughput remained stable across cohort-scale inputs without degradation (Table 3). At 100 million variants — a dataset representative of a population biobank batch — throughput was 72,474 var/s and wall-clock time was 1,379.8 seconds (approximately 23 minutes). RAM scaled approximately linearly with input size due to the output buffer, reaching 21,783 MB at 100 million variants; the reference index component remained constant at ~3.4 GB.
+VarNova throughput remained stable across cohort-scale inputs without degradation (Table 3). At 100 million variants — a dataset representative of a population biobank batch — throughput was 993,344 var/s and wall-clock time was 100.67 seconds (approximately 1.7 minutes) at 48 threads. Peak RAM was 629 MB at 100M variants; the reference index is loaded once and remains constant regardless of input size, with the output buffer accounting for the modest RAM growth.
 
-**Table 3. VarNova cohort-scale throughput (48 threads).**
+**Table 3. VarNova cohort-scale throughput (48 threads, gene-annotation mode).**
 
 | Variant count | Wall time (s) | Throughput (var/s) | Peak RAM (MB) |
 |---|---|---|---|
-| 1,000,000 | 19.9 | 50,251 | 680 |
-| 10,000,000 | 136.5 | 73,260 | 2,441 |
-| 50,000,000 | 694.3 | 72,014 | 11,291 |
-| 100,000,000 | 1,379.8 | 72,474 | 21,783 |
+| 1,000,000 | 2.77 | 361,010 | 509 |
+| 10,000,000 | 10.51 | 951,474 | 544 |
+| 50,000,000 | 50.18 | 996,412 | 624 |
+| 100,000,000 | 100.67 | 993,344 | 629 |
 
 ### 3.3 GIAB Multi-Sample Annotation Accuracy
 
@@ -191,7 +191,7 @@ VarNova's combining arithmetic is more current than InterVar's on the PM2 eviden
 
 ## 4. Discussion
 
-The results presented here demonstrate that high-throughput variant annotation and current ACMG/AMP classification fidelity are not in conflict — both can be achieved simultaneously within a single tool. VarNova's Rust implementation reaches 72,992 variants per second at 48 threads while maintaining a reference-index memory footprint that is independent of variant count, enabling continuous annotation of population-scale cohorts on infrastructure already common in genomic research environments.
+The results presented here demonstrate that high-throughput variant annotation and current ACMG/AMP classification fidelity are not in conflict — both can be achieved simultaneously within a single tool. VarNova's Rust implementation sustains ~1 million variants per second at 48 threads on population-scale cohorts (100 million variants in under 2 minutes) while maintaining a reference-index memory footprint of under 650 MB that is independent of variant count.
 
 The most important finding from the classification validation is also the most practically consequential: the PM2 evidence-strength downgrade (Moderate → Supporting) affects an enormous fraction of automated ACMG classifications on real variant sets. Pathogenic versus Likely Pathogenic is not a cosmetic distinction in clinical reporting — it determines whether a variant can be reported as diagnostic without additional family segregation or functional evidence. Our audit demonstrates that this single criterion error, propagated across all 52,566 PVS1-driven Pathogenic calls in InterVar, is entirely explained by the tool's use of the pre-2018 PM2 Moderate weight. Clinical pipelines relying on InterVar's Pathogenic classifications for PVS1 + population-absence variants should account for this.
 
@@ -205,7 +205,7 @@ Several important limitations of VarNova's current ACMG/AMP engine must be state
 
 ## 5. Conclusions
 
-VarNova provides annotation throughput sufficient for 100-million-variant population cohorts (72,474 var/s, 23 minutes at 48 cores) and an ACMG/AMP classification engine that implements the Tavtigian 2018/2020 quantitative evidence-combining framework, including the PM2 Supporting-strength downgrade, the PS1/PM5 codon-position-keyed lookup, the PP2/BP1 gene-set criteria, and multi-strength REVEL-calibrated PP3/BP4 evidence (Pejaver et al. 2022). HGVS.c concordance against 95,599 ClinVar high-confidence P/LP variants reached 92.509%, improved from 91.4% by the addition of mRNA-guided delins notation (88.3% of ClinVar delins now correctly rendered). A population-scale audit of InterVar demonstrates that the PM2 downgrade is the highest-impact correctness difference between the two tools, affecting the Pathogenic versus Likely Pathogenic determination for any variant where PVS1 and population absence are the primary evidence. All benchmark data, reference database download scripts, and pre-compiled binaries for Linux x86_64 are available at https://github.com/imrobintomar/VarNova_Benchmarks, enabling every result in this manuscript to be independently reproduced.
+VarNova provides annotation throughput sufficient for 100-million-variant population cohorts (993,344 var/s, 1.7 minutes at 48 cores) and an ACMG/AMP classification engine that implements the Tavtigian 2018/2020 quantitative evidence-combining framework, including the PM2 Supporting-strength downgrade, the PS1/PM5 codon-position-keyed lookup, the PP2/BP1 gene-set criteria, and multi-strength REVEL-calibrated PP3/BP4 evidence (Pejaver et al. 2022). HGVS.c concordance against 95,599 ClinVar high-confidence P/LP variants reached 92.509%, improved from 91.4% by the addition of mRNA-guided delins notation (88.3% of ClinVar delins now correctly rendered). A population-scale audit of InterVar demonstrates that the PM2 downgrade is the highest-impact correctness difference between the two tools, affecting the Pathogenic versus Likely Pathogenic determination for any variant where PVS1 and population absence are the primary evidence. All benchmark data, reference database download scripts, and pre-compiled binaries for Linux x86_64 are available at https://github.com/imrobintomar/VarNova_Benchmarks, enabling every result in this manuscript to be independently reproduced.
 
 ---
 
