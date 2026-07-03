@@ -1,8 +1,8 @@
 use varnova_core::types::{Annotation, FuncClass, Strand, Transcript, Variant};
 use varnova_core::GenomeIndex;
 use varnova_io::mrna::MrnaDb;
-use crate::exonic::{classify_coding_snv, classify_coding_indel, intron_relative_cds_pos,
-                     intron_relative_range, intron_relative_pair_ordered};
+use crate::exonic::{classify_coding_snv, classify_coding_indel, classify_coding_delins,
+                     intron_relative_cds_pos, intron_relative_range, intron_relative_pair_ordered};
 
 pub const SPLICING_THRESHOLD_DEFAULT: u32 = 2;
 const UPSTREAM_THRESHOLD:   u32 = 1_000;
@@ -564,8 +564,26 @@ fn classify_coding_tx(
     }
 
     if variant.ref_al.len() != 1 || variant.alt_al.len() != 1 {
-        let len = variant.ref_al.len() as u32;
-        let func = if len % 3 == 0 { FuncClass::NonframeshiftBlockSubstitution }
+        // Try full HGVS delins notation (c.X_YdelinsABC) from mRNA first.
+        if let Some(db) = mrna_db {
+            if let Some(exonic) = classify_coding_delins(variant, tx, db, exon_no) {
+                if exonic.func != FuncClass::UnknownExonic {
+                    let hgvs = exonic.detail.splitn(2, ':')
+                        .nth(1).unwrap_or("").replace(';', ":");
+                    let exonic_func = exonic.func.as_exonic_str().to_string();
+                    return TxAnno {
+                        func:        exonic.func,
+                        gene_detail: String::new(),
+                        exonic_func,
+                        aa_change:   format!("{gene}:{tx_id}:exon{exon_no}:{hgvs}"),
+                        near_splice_boundary: false,
+                    };
+                }
+            }
+        }
+        // Fallback (no mRNA db or position outside CDS): length-based frame call only.
+        let net  = variant.alt_al.len() as i32 - variant.ref_al.len() as i32;
+        let func = if net % 3 == 0 { FuncClass::NonframeshiftBlockSubstitution }
                    else             { FuncClass::FrameshiftBlockSubstitution };
         let exonic_func = func.as_exonic_str().to_string();
         return TxAnno { func, gene_detail: String::new(), exonic_func,

@@ -517,6 +517,84 @@ pub fn classify_coding_indel(
     None
 }
 
+/// HGVS c. notation for a coding block-substitution (delins). Called from
+/// gene.rs only when both ref_al and alt_al are non-"-" and at least one
+/// has length > 1 (SNVs are handled by `classify_coding_snv`).
+/// Produces `c.X_YdelinsABC` notation per HGVS 2.0, section 3.5.
+pub fn classify_coding_delins(
+    variant: &Variant,
+    tx:      &Transcript,
+    mrna_db: &MrnaDb,
+    exon_no: u32,
+) -> Option<ExonicAnnotation> {
+    let mrna   = mrna_db.get(&tx.name)?;
+    let tx_id  = tx.name.split('#').next().unwrap_or(&tx.name);
+    let mito   = tx.chrom == "M" || tx.chrom == "MT";
+    if !cds_is_valid(tx, mrna) {
+        return Some(ExonicAnnotation {
+            func:   FuncClass::UnknownExonic,
+            detail: format!("{tx_id}:?:?"),
+        });
+    }
+
+    // Map both genomic endpoints to mRNA positions.
+    let (mrna_s, cds_mrna_start) = calc_positions(variant.start, tx)?;
+    let (mrna_e, _)              = calc_positions(variant.end,   tx)?;
+    if mrna_s < cds_mrna_start || mrna_e < cds_mrna_start { return None; }
+
+    // Convert to CDS positions (1-based) and sort — on minus strand the
+    // mRNA positions of start/end are swapped relative to genomic order.
+    let raw_s   = mrna_s - cds_mrna_start + 1;
+    let raw_e   = mrna_e - cds_mrna_start + 1;
+    let cds_lo  = raw_s.min(raw_e);
+    let cds_hi  = raw_s.max(raw_e);
+
+    // Alt sequence on the coding (5'→3') strand.
+    let alt_coding: String = if tx.strand == Strand::Minus {
+        variant.alt_al.as_bytes().iter().rev()
+            .map(|&b| complement(b) as char).collect()
+    } else {
+        variant.alt_al.clone()
+    };
+
+    let ref_len = (cds_hi - cds_lo + 1) as i32;
+    let alt_len = alt_coding.len() as i32;
+    let net     = alt_len - ref_len;
+
+    let func = if net % 3 == 0 {
+        FuncClass::NonframeshiftBlockSubstitution
+    } else {
+        FuncClass::FrameshiftBlockSubstitution
+    };
+
+    let cdna = if cds_lo == cds_hi {
+        format!("c.{}delins{}", cds_lo, alt_coding)
+    } else {
+        format!("c.{}_{}delins{}", cds_lo, cds_hi, alt_coding)
+    };
+
+    // Protein: report the first affected amino acid as anchor.
+    // Full in-frame delins protein prediction requires re-translating the
+    // edited mRNA — reporting p.AAANNfs for frameshifts and p.AAANNdelins?
+    // for in-frame is the standard conservative approach.
+    let aa_pos     = (cds_lo - 1) / 3 + 1;
+    let codon_base = (cds_mrna_start as usize - 1) + ((cds_lo as usize - 1) / 3) * 3;
+    let wt_aa      = if codon_base + 2 < mrna.len() {
+        let c = [mrna[codon_base], mrna[codon_base+1], mrna[codon_base+2]];
+        aa3(translate(&c, mito))
+    } else { "?" };
+    let prot = if func == FuncClass::FrameshiftBlockSubstitution {
+        format!("p.{}{}fs", wt_aa, aa_pos)
+    } else {
+        format!("p.{}{}delins?", wt_aa, aa_pos)
+    };
+
+    Some(ExonicAnnotation {
+        func,
+        detail: format!("{tx_id}:{cdna}:{prot}"),
+    })
+}
+
 // ── tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]

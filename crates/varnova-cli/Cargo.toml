@@ -1,6 +1,6 @@
 [package]
 name        = "varnova"
-version     = "0.1.0"
+version     = "0.3.0"
 edition     = "2021"
 # edition 2026 is not yet released — keeping 2021
 authors     = ["Robin Kumar <itsrobintomar@gmail.com> (https://orcid.org/0009-0002-9084-2019)"]

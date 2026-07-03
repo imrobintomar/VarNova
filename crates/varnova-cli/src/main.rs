@@ -7,7 +7,7 @@ use rayon::prelude::*;
 
 use varnova_anno::{annotate_filter, annotate_gene, gene::{annotate_gene_thresh, load_mane_select},
                   PhenotypeDb, gene_disease_columns, phenotype::phenotype_score,
-                  classify_acmg, load_pvs1_lof_genes, load_gene_aliases};
+                  classify_acmg, load_pvs1_lof_genes, load_gene_aliases, load_pp2_genes, load_bp1_genes, load_ps1_pm5_db};
 use varnova_io::{build_from_annovar_idx, build_from_txt, load_refgene, DbLookup, MrnaDb, VcfReader};
 use varnova_io::db_versions::check_db_versions;
 
@@ -124,7 +124,7 @@ fn resolve_mrna(gene_db: &std::path::Path, override_path: Option<&PathBuf>) -> O
 #[derive(Parser)]
 #[command(
     name    = "varnova",
-    version = "0.1.0",
+    version = env!("CARGO_PKG_VERSION"),
     author  = "Robin Kumar (AIIMS, New Delhi) | ORCID: 0009-0002-9084-2019",
     about   = "VarNova — high-performance genomic variant annotator written in Rust",
     long_about = "\
@@ -552,6 +552,32 @@ fn main() -> Result<()> {
         }
     }
 
+    // Auto-load the PP2/BP1 gene-level missense-relevance lists — same
+    // curated source InterVar uses. Fail-safe: if not found, PP2/BP1
+    // simply never fire (no gene-level missense inference is made).
+    'outer4: for dir in &mane_dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.starts_with("PP2_genes") && name.ends_with(".txt") {
+                load_pp2_genes(&path);
+                break 'outer4;
+            }
+        }
+    }
+    'outer5: for dir in &mane_dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.starts_with("BP1_genes") && name.ends_with(".txt") {
+                load_bp1_genes(&path);
+                break 'outer5;
+            }
+        }
+    }
+
     // configure logger from -v flags
     let log_level = match cli.verbose {
         0 => "warn",
@@ -734,6 +760,28 @@ fn run_table(args: TableArgs) -> Result<()> {
     // check for outdated DBs (at most once per week, non-blocking)
     if let Some(db_dir) = args.gene_db.parent() {
         check_db_versions(db_dir);
+    }
+
+    // ── LOAD PS1/PM5 codon-position-keyed reference (gated on `index`) ──────
+    // Needs the just-built GenomeIndex to resolve each reference row's
+    // genomic position to its gene — done once here, not per-variant.
+    for dir in ["varnova_db".to_string(), "/home/drprabudh/varnova_db".to_string()]
+        .into_iter()
+        .map(|d| if d.starts_with('/') { std::path::PathBuf::from(d) }
+                 else { std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(d) })
+    {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let mut found = false;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.starts_with("PS1_AA_change_patho") && name.ends_with(".txt") {
+                load_ps1_pm5_db(&path, &index);
+                found = true;
+                break;
+            }
+        }
+        if found { break; }
     }
 
     // ── LOAD mRNA DB ONCE (skip if --no-mrna) ────────────────────────────────
