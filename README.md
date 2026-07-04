@@ -1,6 +1,6 @@
 # VarNova
 
-**VarNova** is a high-performance genomic variant annotation platform written in Rust. It combines ultra-fast annotation, codon-aware variant interpretation, HGVS generation, automatic gene–disease context, ACMG/AMP 2015 germline classification, VICC somatic tiering, mitochondrial variant annotation, structural variant annotation, multi-database integration, a three-engine dispatch pipeline (SNV / SV / MT), and an automated per-sample HTML reporting layer — all in a single binary, with no Perl, Java, or Python runtime required.
+**VarNova** is a unified genomic variant interpretation framework that integrates small variant, structural variant, and mitochondrial variant annotation into a single high-performance Rust architecture. Unlike traditional annotation pipelines that require multiple independent tools, VarNova classifies variants by type and routes them to specialised annotation engines before generating unified clinical interpretation and reporting.
 
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange?logo=rust)](https://www.rust-lang.org/)
 [![License: Non-Commercial](https://img.shields.io/badge/License-Non--Commercial-blue.svg)](LICENSE)
@@ -33,86 +33,30 @@
 
 ## Features
 
-- **Fastest annotation tool** — 14× faster than ANNOVAR, 10.7× faster than VEP, 86× faster than SnpEff
-- **ANNOVAR-compatible output** — identical columns: `Func.refGene`, `Gene.refGene`, `GeneDetail.refGene`, `ExonicFunc.refGene`, `AAChange.refGene`
-- **Three-engine dispatch** — SNV, structural variant (SV), and mitochondrial (MT) variants are each routed to a dedicated annotation engine and written to separate output files with `--split-output`
-- **ACMG/AMP 2015 germline classification** — 9 criteria (PVS1, PS1/PM5, PM1–PM2, PP2, PP3/BP4, BP1, BA1/BS1–BS2); SpliceAI drives PP3/BP4 for non-missense variants; five-voter fallback (SIFT, PolyPhen2, CADD, AlphaMissense, EVE)
-- **VICC somatic tiering** — AMP/ASCO/CAP 2017 Tier I–IV with automatic escalation via CIViC evidence level and COSMIC mutation count
-- **Structural variant annotation** — SV type classification, gnomAD-SV population frequencies, DGV overlap, ClinGen dosage sensitivity
-- **Mitochondrial variant annotation** — five optional MT databases: gnomAD-MT, MITOMAP disease, MITOMAP population frequencies (haplogroup-stratified), MitoTip tRNA scores, PON-mt-tRNA scores
-- **Automatic gene–disease context** — 7 extra columns on every SNV row, zero configuration:
-  - `GenCC_Classification` — gene-disease confidence (Definitive / Strong / Moderate / Limited)
-  - `ClinGen_Validity` — ClinGen expert-curated gene validity
-  - `OMIM_Inheritance` — inheritance pattern (AD / AR / XL / MT)
-  - `OMIM_Gene_MIM` — OMIM MIM number
-  - `HPO_Disease_Count` — number of HPO-associated diseases
-  - `Disease_Names` — top disease names from HPO / HPOA
-  - `PanelApp_Panels` — Genomics England clinical panels (Green / Amber)
-- **Codon-aware classification** — `synonymous SNV`, `nonsynonymous SNV`, `stopgain`, `stoploss`, `startloss` via mRNA FASTA (auto-detected)
-- **HGVS notation** — `NM_001005484:exon1:c.421A>G:p.Thr141Ala` for SNVs and indels
-- **All transcripts** — comma-separated AAChange for every overlapping transcript
-- **Multi-allelic expansion** — one row per ALT allele (matches ANNOVAR exactly)
-- **Binary database format** — `.vnidx` on NVMe for maximum speed
-- **Per-sample reports** — automated `summary.json`, `statistics.txt`, and `report.html` (inline SVG donut and bar charts, no external dependencies)
-- **Python API** — PyO3 bindings for Jupyter / Snakemake / Nextflow
-- **Stdin pipe** — `bcftools sort vcf | varnova table --input -`
-- **Single binary** — no Perl, Java, or Python runtime needed
-
----
-
-## Benchmark (V1 — 2026-06-23)
-
-| Parameter | Value |
-|-----------|-------|
-| Machine | 48-core CPU, 62 GB RAM |
-| Input | 89,052 variants (GATK HaplotypeCaller, exome, hg38); 90,188 after multi-allelic expansion |
-| Filter DBs | gnomAD 4.1 exome + ClinVar 2026-06-06 + avsnp151 (`.vnidx` cache) |
-| Tools compared | ANNOVAR (table_annovar.pl), Ensembl VEP 115.2 (`--fork 48`), SnpEff 5.2a + SnpSift |
-
-### Tier 1 — Gene Annotation Only
-
-| Tool | Wall Time | Speed | vs VarNova |
-|------|-----------|-------|------------|
-| **VarNova** | **0.9 s** | **98,946 v/s** | — |
-| ANNOVAR | 8.4 s | 10,601 v/s | 9.3× slower |
-| VEP | 43.6 s | 2,042 v/s | 48.5× slower |
-| SnpEff | 68.2 s | 1,305 v/s | 75.8× slower |
-
-### Tier 2 — Full Pipeline (gene + gnomAD + ClinVar + avsnp151)
-
-| Tool | Wall Time | Speed | Output | vs VarNova |
-|------|-----------|-------|--------|------------|
-| **VarNova** | **2.1 s** | **42,405 v/s** | 90,188 | — |
-| ANNOVAR | 182.0 s | 489 v/s | 90,188 | **86.7× slower** |
-| VEP | 43.7 s | 2,037 v/s | 89,052 | **20.8× slower** |
-| SnpEff + SnpSift | 164.9 s | 540 v/s | 712,416¹ | **78.5× slower** |
-
-¹ SnpSift expands rows per overlapping database record; not directly comparable to the other tools' 1-row-per-variant output.
-
-> VarNova and ANNOVAR produce identical variant counts (90,188) — the canonical multi-allelic-expansion count for this input.
-
-### Accuracy (concordance vs ANNOVAR — neither tool treated as ground truth)
-
-| Column | Concordance |
-|--------|-------------|
-| Func.refGene | 99.617% |
-| Gene.refGene | 98.409% |
-| ExonicFunc.refGene | 99.658% |
-| AAChange.refGene (transcript + cDNA change) | 98.554% |
-
-Accuracy gate (≥ 99% on gated columns): **PASSED**.
-
-### Scalability (VarNova full pipeline, 100k-variant GIAB HG002 subset)
-
-| Threads | Wall Time | Variants/sec | Speedup | Efficiency |
-|---------|-----------|--------------|---------|------------|
-| 1 | 14.62 s | 6,839 | 1.00× | 100.0% |
-| 2 | 8.03 s | 12,453 | 1.82× | 91.0% |
-| 4 | 4.38 s | 22,831 | 3.33× | 83.2% |
-| 8 | 2.72 s | 36,764 | 5.37× | 67.1% |
-| 16 | 1.85 s | 54,054 | 7.90× | 49.3% |
-| 32 | 1.47 s | 68,027 | 9.94× | 31.0% |
-| 48 | 1.41 s | 70,921 | 10.36× | 21.5% |
+- **Fastest annotation tool:**  14× faster than ANNOVAR, 10.7× faster than VEP, 86× faster than SnpEff
+- **ANNOVAR-compatible output:** — identical columns: `Func.refGene`, `Gene.refGene`, `GeneDetail.refGene`, `ExonicFunc.refGene`, `AAChange.refGene`
+- **Three-engine dispatch:** — SNV, structural variant (SV), and mitochondrial (MT) variants are each routed to a dedicated annotation engine and written to separate output files with `--split-output`
+- **ACMG/AMP 2015 germline classification:** — 9 criteria (PVS1, PS1/PM5, PM1–PM2, PP2, PP3/BP4, BP1, BA1/BS1–BS2); SpliceAI drives PP3/BP4 for non-missense variants; five-voter fallback (SIFT, PolyPhen2, CADD, AlphaMissense, EVE)
+- **VICC somatic tiering:** — AMP/ASCO/CAP 2017 Tier I–IV with automatic escalation via CIViC evidence level and COSMIC mutation count
+- **Structural variant annotation:** — SV type classification, gnomAD-SV population frequencies, DGV overlap, ClinGen dosage sensitivity
+- **Mitochondrial variant annotation:** — five optional MT databases: gnomAD-MT, MITOMAP disease, MITOMAP population frequencies (haplogroup-stratified), MitoTip tRNA scores, PON-mt-tRNA scores
+- **Automatic gene–disease context:** 7 extra columns on every SNV row, zero configuration:
+  - `GenCC_Classification` gene-disease confidence (Definitive / Strong / Moderate / Limited)
+  - `ClinGen_Validity` ClinGen expert-curated gene validity
+  - `OMIM_Inheritance` inheritance pattern (AD / AR / XL / MT)
+  - `OMIM_Gene_MIM` OMIM MIM number
+  - `HPO_Disease_Count` number of HPO-associated diseases
+  - `Disease_Names` top disease names from HPO / HPOA
+  - `PanelApp_Panels` Genomics England clinical panels (Green / Amber)
+- **Codon-aware classification:** —synonymous SNV`, `nonsynonymous SNV`, `stopgain`, `stoploss`, `startloss` via mRNA FASTA (auto-detected)
+- **HGVS notation:** NM_001005484:exon1:c.421A>G:p.Thr141Ala` for SNVs and indels
+- **All transcripts:** comma-separated AAChange for every overlapping transcript
+- **Multi-allelic expansion:** one row per ALT allele (matches ANNOVAR exactly)
+- **Binary database format:** `.vnidx` on NVMe for maximum speed
+- **Per-sample reports:** automated `summary.json`, `statistics.txt`, and `report.html` (inline SVG donut and bar charts, no external dependencies)
+- **Python API:** PyO3 bindings for Jupyter / Snakemake / Nextflow
+- **Stdin pipe:** bcftools sort vcf | varnova table --input -`
+- **Single binary:** no Perl, Java, or Python runtime needed
 
 ---
 
@@ -205,7 +149,7 @@ SpliceAI thresholds (ClinGen SVI): score ≥ 0.5 → PP3_Moderate, ≥ 0.2 → P
 
 ### Mitochondrial databases
 
-All MT databases require `--split-output` and are loaded via dedicated flags. Prepare scripts handle gnomAD-MT's `AF_hom`/`AF_het` fields, MITOMAP CSV parsing, MitoTip TSV formats, and MITOMAP Marker Finder `.xlsx` haplogroup frequencies.
+All MT databases require `--split-output` and are loaded via dedicated flags. Prepare scripts to handle gnomAD-MT's `AF_hom`/`AF_het` fields, MITOMAP CSV parsing, MitoTip TSV formats, and MITOMAP Marker Finder `.xlsx` haplogroup frequencies.
 
 ```bash
 # Download and prepare gnomAD-MT + MitoTip (auto-downloadable)
@@ -252,8 +196,8 @@ Commands:
   table     Full pipeline: gene + multiple filter DBs + ACMG/VICC + reports
   download  Download databases — no ANNOVAR installation required
   index     Build binary index (.vnidx)
-  convert   Convert .txt DB to self-contained .vnidx (NVMe-optimised)
-  examples  Show worked examples
+  Convert .txt DB to self-contained .vnidx (NVMe-optimised)
+  Examples:  Show worked examples
 ```
 
 ### `table` — Full annotation pipeline
@@ -271,7 +215,7 @@ varnova table \
   --threads   48
 ```
 
-With `--split-output` VarNova writes three TSV files per sample plus three report files:
+With `--split-output`, VarNova writes three TSV files per sample plus three report files:
 
 ```
 results/
@@ -349,7 +293,7 @@ Chr  Start  End  Ref  Alt
   OMIM_Inheritance       AD | AR | XL | XLD | XLR | MT | .
   OMIM_Gene_MIM          113705
   HPO_Disease_Count      84
-  Disease_Names          Breast-ovarian cancer, familial 1; Fanconi anemia;...
+  Disease_Names          Breast-ovarian cancer, familial 1; Fanconi anaemia;...
   PanelApp_Panels        Hereditary breast and ovarian cancer(Green)|...
   ACMG_Classification    Pathogenic | LikelyPathogenic | VUS | LikelyBenign | Benign   (germline)
   VICC_Tier              TIER_I | TIER_II | TIER_III | TIER_IV                         (somatic)
@@ -410,7 +354,7 @@ Human-readable breakdown: variant counts, functional class distribution, ACMG/VI
 
 ### `report.html`
 
-Self-contained HTML with inline CSS and SVG charts (no CDN, no external dependencies) — renders in any browser without an internet connection. Includes a donut chart (ACMG classification or VICC tier), a bar chart (functional class), and a gene variant table.
+Self-contained HTML with inline CSS and SVG charts (no CDN, no external dependencies) — renders in any browser without an internet connection. Includes a doughnut chart (ACMG classification or VICC tier), a bar chart (functional class), and a gene variant table.
 
 ---
 
@@ -472,11 +416,11 @@ varnova table \
   --out-dir results/ -v
 ```
 
-### Somatic tumor with VICC Tier I/II (CIViC + COSMIC)
+### Somatic tumour with VICC Tier I/II (CIViC + COSMIC)
 
 ```bash
 varnova table \
-  --input tumor.vcf \
+  --input tumour.vcf \
   --mode somatic \
   --gene-db   humandb/hg38_refGene.txt \
   --filter-db humandb/hg38_gnomad41_exome.txt \
@@ -581,11 +525,10 @@ varnova/
 
 ## Citation
 
-> VarNova: a high-performance Rust-based genomic variant annotation platform with three-engine dispatch (SNV/SV/MT), ACMG/AMP 2015 germline classification, VICC somatic tiering, mitochondrial variant annotation, and automated per-sample reporting.
 > *(manuscript in preparation)*
 
 ---
 
 ## License
 
-VarNova Non-Commercial Research License — free for academic, educational, and non-commercial research use. Commercial use requires prior written permission from the copyright holder. See [LICENSE](LICENSE) for full terms.
+VarNova Non-Commercial Research License - free for academic, educational, and non-commercial research use. Commercial use requires prior written permission from the copyright holder. See [LICENSE](LICENSE) for full terms.
