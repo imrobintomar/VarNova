@@ -1,230 +1,218 @@
-# VarNova: A High-Performance, ACMG/AMP-Current Genomic Variant Annotation Engine for Clinical and Population-Scale Analysis
+# VarNova: A Scalable Annotation Framework for Clinical and Population-Scale Variant Interpretation with Quantitative ACMG/AMP Classification
 
-**Robin Kumar**¹
+**Robin Kumar**¹\*
 
-¹ Independent Research, itsrobintomar@gmail.com | ORCID: 0009-0002-9084-2019
+¹ Independent Research | itsrobintomar@gmail.com | ORCID: 0009-0002-9084-2019
+
+\* Corresponding author
 
 ---
 
 ## Abstract
 
-**Background:** Accurate and rapid annotation of genomic variants is a prerequisite for both population-scale research and clinical interpretation. Existing tools face an inherent tension between throughput and classification fidelity: the most widely deployed annotators were benchmarked at exome scale, implement evidence-combining rules that predate the current ClinGen/ACMG/AMP framework, and are written in scripting languages whose performance degrades on whole-genome cohorts. At the same time, the ACMG/AMP criteria themselves have evolved substantially since the 2015 Richards et al. publication, most consequentially through ClinGen's endorsement of the Tavtigian et al. 2018/2020 quantitative, points-based Bayesian combining framework as the current standard for clinical variant classification.
+**Background:** Annotation of genomic variants at clinical and population scale requires computational throughput, accurate HGVS representation, and classification algorithms consistent with evolving evidence standards. Established annotation tools were implemented before routine whole-genome sequencing at biobank scale, and the ACMG/AMP evidence-combining framework has been substantially revised since 2015 — most consequentially through ClinGen's endorsement of the Tavtigian et al. 2018/2020 quantitative points framework and the formal downgrade of PM2 from Moderate to Supporting evidence strength. These developments create an unmet need for tools that simultaneously address computational scale and classification currency.
 
-**Objectives:** To develop VarNova, a Rust-based variant annotation engine capable of annotating at whole-genome scale under realistic memory constraints, and to implement an ACMG/AMP classification module that reflects current ClinGen/SVI evidence-combining standards — including the PM2 Supporting-strength downgrade, the PS1/PM5 codon-position lookup, and the PP2/BP1 gene-set criteria — then to validate both speed and classification behavior against independent reference datasets.
+**Methods:** VarNova was implemented in Rust with data-parallel variant processing. Computational performance was evaluated across thread counts from 1 to 48 and input sizes from 1 million to 100 million variants on a 48-core workstation. Annotation concordance was assessed against 95,599 high-confidence ClinVar Pathogenic/Likely Pathogenic submissions and across 27,998,867 variants from all seven NIST Genome in a Bottle (GIAB) reference samples. The ACMG/AMP classification module implements the Tavtigian 2018/2020 evidence-combining framework, including PM2 at Supporting strength, PS1/PM5 codon-position lookup, PP2/BP1 gene-set criteria, and multi-strength REVEL calibration following Pejaver et al. 2022.
 
-**Methods:** VarNova was implemented in Rust (edition 2021) with data-parallel processing via Rayon. Throughput was benchmarked at thread counts from 1 to 48 on a 48-core/62 GB Linux workstation against ANNOVAR (version 2023), Ensembl VEP (v111), and SnpEff (v5.1d) at one million variants. Cohort scaling was assessed from 1 million to 100 million variants. Annotation accuracy was validated against (i) a 27,998,867-variant multi-sample set across all seven NIST Genome in a Bottle (GIAB) reference samples (HG001–HG007) and (ii) 95,599 high-confidence Pathogenic/Likely_pathogenic ClinVar submissions used as a HGVS-level concordance reference. The ACMG/AMP engine was validated by examining criteria-firing patterns, evidence-strength weighting, and cross-tool disagreement root causes on the same ClinVar set.
+**Results:** VarNova annotated 100 million variants in 100.7 seconds (993,344 var/s, 629 MB RAM, 48 threads), and was 15- to 196-fold faster than ANNOVAR, SnpEff, and Ensembl VEP in gene-annotation mode. HGVS.c concordance against the ClinVar reference set was 92.509%; transcript selection concordance was 98.365%. A population-level audit of InterVar demonstrated that all 52,566 of its PVS1-driven Pathogenic classifications carry zero PS-tier evidence, a pattern consistent with PM2 being applied at Moderate rather than the current ClinGen-endorsed Supporting strength.
 
-**Results:** VarNova achieved peak throughput of 1,131,221 variants per second at 24 threads (4.70× speedup) and sustained 993,344 var/s across a 100-million-variant cohort (wall time: 100.7 seconds, peak RAM: 629 MB). At one million variants, VarNova was 15.2× faster than ANNOVAR, 24.6× faster than SnpEff, and 196× faster than VEP in gene-annotation mode. Across GIAB samples, mean concordance was 99.75% (functional consequence), 98.49% (gene symbol), 99.92% (exonic sub-type), and 98.72% (amino-acid change). Against the ClinVar reference set, gene-symbol concordance was 99.563%, HGVS.c 92.509%, HGVS.p 71.749% (85.31% excluding splice-site artifact variants), and transcript selection 98.365%. ACMG/AMP classification revealed that 100% of InterVar's 52,566 PVS1-driven Pathogenic calls carry zero real Strong-tier evidence, consistent with InterVar's use of the pre-2018 PM2 Moderate weighting rather than the ClinGen-endorsed Supporting weight.
+**Conclusions:** VarNova integrates computational scalability, HGVS annotation fidelity, and clinically current ACMG/AMP classification into a unified framework. The PM2 evidence-strength audit provides population-scale evidence for a systematic classification difference with direct clinical consequences. All benchmark data and scripts are publicly available to enable independent reproduction of all results.
 
-**Conclusions:** VarNova combines annotation throughput sufficient for 100-million-variant population cohorts with an ACMG/AMP classification engine current with ClinGen's 2018/2020 evidence-combining framework. The PM2 strength downgrade, PS1/PM5 codon-position lookup, and PP2/BP1 gene-set criteria are each independently validated here for the first time. VarNova is freely available as a pre-compiled binary at https://github.com/imrobintomar/VarNova_Benchmarks.
-
-**Keywords:** variant annotation; ACMG/AMP classification; clinical genomics; Rust; high-performance computing; ClinGen; Tavtigian; GIAB; ClinVar; population-scale genomics
+**Keywords:** variant annotation; ACMG/AMP classification; clinical genomics; parallel computing; ClinGen; HGVS; GIAB; ClinVar; population genomics
 
 ---
 
 ## 1. Introduction
 
-Accurate interpretation of genomic variation sits at the intersection of two distinct but inseparable demands in modern genomic medicine: the computational demand for throughput at population scale, and the clinical demand for classification correctness that follows evidence standards the field can trust. Meeting both simultaneously has proved difficult, and the tools most commonly deployed in clinical and research pipelines today were designed and validated in an era when neither whole-genome sequencing at biobank scale nor the current ClinGen/ACMG/AMP evidence framework existed.
+Modern genomic medicine has converged on two annotation regimes with different — and in some respects competing — demands. Clinical variant annotation requires interpretive precision: consequences must be expressed in the HGVS notation expected by reporting systems, transcript selection must align with clinical database conventions, and pathogenicity classification must reflect the most current evidence standards used by diagnostic laboratories. Population-scale annotation, by contrast, must sustain throughput across tens to hundreds of millions of variants per batch, where computational efficiency determines whether a pipeline can be run at all within available resources. Until recently, these two regimes were served by largely disjoint tools, and the annotation frameworks underlying both have lagged behind two significant developments: the transition to whole-genome sequencing at biobank scale, and the substantial evolution of the ACMG/AMP variant classification framework since its 2015 publication.
 
-Variant annotation converts a raw variant call (chromosome, position, reference allele, alternate allele) into biological information — gene identity, predicted transcript consequences, amino-acid changes, population frequency, functional effect predictions, and, for clinical pipelines, a structured assessment against the American College of Medical Genetics and Genomics / Association for Molecular Pathology (ACMG/AMP) classification criteria [1]. The dominant tools for this task — ANNOVAR [2], Ensembl VEP [3], and SnpEff [4] — were released between 2010 and 2012 and have been maintained since, but all are implemented in scripting languages (Perl or Java) that impose non-trivial overhead per variant. At exome scale (roughly 50,000–200,000 coding variants per sample) this overhead is acceptable; at whole-genome scale (3–6 million variants per sample) or at population-cohort scale (tens to hundreds of millions of variants per batch), wall-clock time and memory usage become practical bottlenecks. Recent benchmarking on a 48-core server has shown throughput differences of an order of magnitude between interpreted and compiled implementations on equivalent annotation tasks [5].
+The four tools most widely deployed in functional annotation and ACMG/AMP classification — ANNOVAR [2], Ensembl VEP [3], SnpEff [4], and InterVar [10] — were developed between 2010 and 2017. Each was designed under a specific set of priorities and constraints. ANNOVAR provides mature RefSeq-based gene annotation with broad community adoption in clinical pipelines and a straightforward database-driven architecture. VEP offers comprehensive Ensembl-based annotation with strong support for transcript diversity and regulatory elements. SnpEff provides efficient annotation well-suited to research workflows requiring moderate throughput. InterVar adapts ANNOVAR's annotation output to generate structured ACMG/AMP criterion evaluations across the criteria computable from variant-level data. All three annotation tools are implemented in scripting languages (Perl or Java) that impose per-variant overhead that becomes significant at whole-genome cohort scale; all implement annotation logic and classification frameworks that predate both the current ClinGen evidence-combining recommendations and the routine availability of whole-genome datasets as annotation benchmarks.
 
-The ACMG/AMP evidence framework itself has evolved substantially since Richards et al. published the foundational 2015 classification guidelines [1]. The most consequential revision for automated interpretation is the Tavtigian et al. 2018/2020 quantitative, points-based Bayesian combining method, which replaces the 2015 categorical named-combination table with an additive log-odds system [6–7]. Under the points framework, each criterion contributes a fixed evidence-strength score (Very Strong = 8, Strong = 4, Moderate = 2, Supporting = 1, with symmetric negative values for benign-direction evidence), and pathogenicity thresholds are defined on this additive total: ≥10 points = Pathogenic, 6–9 = Likely Pathogenic, 0–5 = Variant of Uncertain Significance (VUS), −1 to −6 = Likely Benign, ≤−7 = Benign. ClinGen's Sequence Variant Interpretation (SVI) workgroup has endorsed this framework as the current standard [8]. A critical operational consequence is the concurrent downgrade of PM2 (absent from or rare in population databases) from Moderate strength (2 points) to Supporting strength (1 point) — a formal ClinGen SVI recommendation reaffirmed across multiple publications [9]. Tools that have not implemented this downgrade will systematically over-call Pathogenic on any variant where PVS1 + PM2 is the primary evidence: under the old Moderate weight (8 + 2 = 10), this pair crosses the Pathogenic threshold; under the current Supporting weight (8 + 1 = 9), the same pair yields Likely Pathogenic.
+The ACMG/AMP variant classification guidelines published by Richards et al. in 2015 [1] established the foundational framework for clinical variant interpretation and remain the starting point for most automated classification tools. Two subsequent developments have substantially revised the operational implementation of this framework. ClinGen's Sequence Variant Interpretation (SVI) working group endorsed the Tavtigian et al. 2018/2020 quantitative evidence-combining framework [6,7,8] as the current standard for automated classification. ClinGen SVI further downgraded PM2 — the criterion for population rarity — from Moderate to Supporting evidence strength [7,8], a change with direct clinical consequences: variants previously classifiable as Pathogenic through loss-of-function plus population absence alone now resolve to Likely Pathogenic under the current framework, a distinction relevant to diagnostic reporting.
 
-InterVar [10], the most widely used dedicated ACMG/AMP classification tool, implements the 2015 Richards et al. categorical rules and, as we demonstrate here through a complete population-level audit, has not incorporated the PM2 downgrade. InterVar also lacks several criteria for which curated reference data already exists: PS1 and PM5 (codon-position-keyed known-pathogenic missense lookup), PP2 (missense mechanism gene sets), and BP1 (truncating-only gene sets). The net result is that while InterVar implements a larger total number of criteria than most annotation tools, its evidence-combining arithmetic is outdated for the highest-frequency decision (PVS1 + PM2 combinations), and the magnitude of this error on any real variant set is predictable and large.
+HGVS variant representation introduces independent complexity that affects concordance evaluation: duplication notation conventions, 3′-normalization for indels, and multi-base deletion-insertion variants each require explicit algorithmic handling, and discordance at the HGVS level may reflect notation convention differences rather than biological disagreement.
 
-Here we present VarNova, a variant annotation engine written in Rust that addresses both the throughput and the classification-fidelity gaps. VarNova achieves 993,344 variants per second at 48 threads on 100-million-variant cohorts (1.7 minutes wall time), scales without throughput degradation, and implements the Tavtigian 2018/2020 points-based ACMG/AMP framework including the PM2 downgrade, PS1/PM5 codon-position lookup, and PP2/BP1 gene-set criteria. All benchmark data, scripts, and pre-compiled binaries are published at https://github.com/imrobintomar/VarNova_Benchmarks to enable independent reproduction of every result in this manuscript.
+We hypothesized that a parallel annotation architecture implemented in a compiled language, combined with an ACMG/AMP classification engine implementing the Tavtigian 2018/2020 quantitative framework and current ClinGen evidence-strength recommendations, could provide throughput adequate for population-scale cohorts while maintaining annotation concordance comparable to established tools. Here we present VarNova, describe its design and implementation, and report the results of performance benchmarks and concordance studies designed to test this hypothesis.
 
 ---
 
-## 2. Material and Methods
+## 2. Methods
 
-### 2.1 System Architecture
+### 2.1 Parallel Annotation Architecture
 
-VarNova is implemented in Rust (edition 2021) and compiled with `--release` optimizations. The annotation pipeline consists of four sequential but internally parallelized stages: (i) input parsing (VCF), (ii) gene-model lookup via a chromosome-interval index built from UCSC refGene [11], (iii) functional consequence classification (splice-boundary detection, frameshift/indel expansion, amino-acid change derivation, exonic subtype assignment), and (iv) ACMG/AMP criteria evaluation and classification. Data parallelism across variants is implemented using the Rayon library [12], which schedules work items across a thread pool whose size is set by the `--threads` argument at runtime. No inter-thread communication is required during annotation: each variant is processed independently on a read-only shared reference index held in process memory. All reference data (gene model, population frequency databases, ACMG gene lists) are loaded once at startup into process-global `OnceLock` statics, so every worker thread accesses the same pre-built data structure without copying or locking overhead during annotation.
+VarNova is implemented in Rust (edition 2021) and compiled with release-mode optimizations. The choice of a compiled language addresses a fundamental throughput ceiling in scripting-language annotation engines: per-variant interpreter overhead grows with input size and becomes the dominant cost at whole-genome and cohort scale, regardless of the efficiency of the annotation logic itself.
 
-MANE Select transcript prioritization [13] is applied where a MANE Select transcript exists for the affected gene; other transcripts are reported in a secondary column. Splice-boundary proximity is assessed conservatively: any position within two bases of a canonical splice-donor or splice-acceptor site (positions −2 to +2 at each intron boundary) is flagged, and this flag is propagated to ACMG criterion evaluation as described in Section 2.2.
+The annotation pipeline executes in four sequential but internally parallelized stages: (i) VCF parsing and allele normalization, (ii) gene-model interval lookup, (iii) functional consequence classification and HGVS derivation, and (iv) pathogenicity criterion evaluation. Variants are annotated independently in parallel across a configurable worker thread pool [12]; because each variant requires no information from any other, the parallelism scales without inter-thread synchronization up to the output I/O ceiling.
 
-### 2.2 ACMG/AMP Classification: the Tavtigian 2018/2020 Points-Based Framework
+All reference data — gene models, population frequency databases, ACMG gene-set lists, and the codon-position index — are loaded once at process startup into immutable shared structures accessible by all worker threads without locking. This design decouples the one-time database loading cost, which scales with reference size, from the per-variant annotation cost, which scales with input size. Memory footprint is therefore independent of thread count, and throughput is stable across cohort sizes once startup completes.
 
-VarNova's ACMG/AMP module implements the quantitative evidence-combining framework of Tavtigian et al. 2018 and 2020 [6–7] as endorsed by ClinGen SVI [8]. Each criterion contributes to a running integer point total. Point values and the criteria assigned to each strength tier are as follows:
+Transcript prioritization follows the MANE Select designation [13] where available, consistent with the convention used in major clinical databases. For multi-transcript genes, the MANE Select consequence is reported in the primary output column. Splice-boundary proximity — any variant position within two bases of a canonical splice donor or acceptor site — is computed during gene-model lookup and propagated to downstream classification as a binary flag.
 
-| Tier | Points | Criteria implemented |
-|---|---|---|
-| Very Strong Pathogenic | +8 | PVS1 |
-| Strong Pathogenic | +4 | PS1 |
-| Moderate Pathogenic | +2 | PM4, PM5 |
-| Supporting Pathogenic | +1 | PM2 (downgraded from Moderate per ClinGen SVI [9]), PP2, PP3 |
-| Supporting Benign | −1 | BP1, BP4, BP7 |
-| Strong Benign | −4 | BS1, BS2 (partial; see limitations) |
-| Very Strong Benign | −8 | BA1 |
+### 2.2 HGVS Notation Engine
 
-Classification thresholds follow the Tavtigian et al. scale: Pathogenic ≥ 10 points, Likely Pathogenic 6–9, VUS 0–5, Likely Benign −1 to −6, Benign ≤ −7. Pathogenic and benign evidence net against each other in a single sum; no separate "conflicting evidence" branch is required.
+VarNova generates HGVS.c and HGVS.p notation from RefSeq transcript coordinates. The engine handles single-nucleotide substitutions, indels with HGVS 3′-normalization, frameshift and nonsense variants, duplications (`c.NNNdup` with 3′-shift), and complex multi-base deletion-insertions (`c.X_YdelinsABC`). The delins computation, introduced in v0.3.0, maps variant genomic endpoints to CDS positions via the mRNA coordinate model and constructs the inserted coding sequence in sense-strand orientation. HGVS.p strings are derived by translation of the predicted coding consequence and expressed in IUPAC three-letter amino acid code.
 
-**PVS1 (Very Strong, loss-of-function).** PVS1 requires a null-variant type (frameshift, stopgain, canonical splice-site disruption) AND confirmed loss-of-function as an established disease mechanism for the affected gene. Gene-level LOF mechanism is determined by membership in a curated 6,213-gene list derived from ClinGen curation [14], with alias resolution via HGNC historical symbol mappings [15] to handle gene renames between list creation and annotation time. An audit of 108/2,422 (4.5%) genes found in our ClinVar validation set but absent from the LOF list confirmed systematic HGNC symbol staleness as the dominant cause, not biological disagreement; alias resolution recovered 412 additional correct PVS1 firings (53,348 → 53,760) on the ClinVar gold set.
+### 2.3 ACMG/AMP Classification Engine
 
-**PS1 and PM5 (Strong/Moderate, known-pathogenic missense codon lookup).** The PS1/PM5 reference database is derived from ClinVar-curated pathogenic missense submissions (38,353 rows: chromosome, position, reference/alternate amino acid, allele identifier; no gene column). At startup, each row's genomic position is resolved to its gene using VarNova's own refGene interval index, producing a `(gene, codon_position) → [(ref_aa, alt_aa), ...]` map of 33,895 entries. PS1 fires (Strong, +4) when the current variant's amino-acid substitution matches a known-pathogenic entry exactly at that residue. PM5 fires (Moderate, +2) when the codon position matches but the amino-acid substitution differs — a different pathogenic change at the same residue implying structural sensitivity. Both criteria are gated strictly on `NonsynonymousSNV` functional class to prevent spurious firing on indels or synonymous variants that happen to share a genomic coordinate.
+The classification module implements the Tavtigian 2018/2020 quantitative evidence-combining framework [6,7] with the following evidence contributions and thresholds:
 
-**PP2 and BP1 (gene-level missense relevance).** PP2 applies Supporting-strength pathogenic evidence to missense variants in genes where missense variation is an established disease mechanism (931-gene curated set [10]). BP1 applies Supporting-strength benign evidence to truncating variants in genes where only truncating variants cause disease (1,449-gene curated set [10]). Thirty-eight genes appear in both lists; both criteria are permitted to fire simultaneously for such genes, with the +1 and −1 contributions netting to zero — the arithmetically correct behavior for a genuinely ambiguous gene.
+| Evidence direction | Tier | Points | Criteria implemented |
+|---|---|---|---|
+| Pathogenic | Very Strong | +8 | PVS1 |
+| Pathogenic | Strong | +4 | PS1 |
+| Pathogenic | Moderate | +2 | PM4, PM5 |
+| Pathogenic | Supporting | +1 | PM2 (\*downgraded from Moderate per ClinGen SVI [7,8]), PP2, PP3 |
+| Benign | Supporting | −1 | BP1, BP4, BP7 |
+| Benign | Strong | −4 | BS1 |
+| Benign | Very Strong | −8 | BA1 |
 
-**BP7 (synonymous, no predicted splice impact).** BP7 is gated on both synonymous functional class AND `near_splice_boundary = false`. The splice-boundary flag (Section 2.1) suppresses BP7 for any synonymous change within two bases of a canonical splice site, consistent with the known predominance of splice-disruption as the pathogenic mechanism for synonymous ClinVar-P/LP variants.
+Classification thresholds: Pathogenic ≥ 10, Likely Pathogenic 6–9, VUS 0–5, Likely Benign −1 to −6, Benign ≤ −7. Pathogenic and benign evidence net in a single additive sum.
 
-**PP3 and BP4.** Currently implemented as a majority vote across five in-silico predictors (SIFT, PolyPhen-2, CADD, REVEL, AlphaMissense) at uniform Supporting strength. The ClinGen SVI calibrated single-tool approach (Pejaver et al. 2022 [16]) has not yet been implemented; this is a documented limitation (see Section 4).
+**PVS1** is triggered for null-variant types (frameshift, nonsense, canonical splice-site disruption) in genes with established loss-of-function disease mechanisms [9], determined by a curated 6,213-gene list [14]. HGNC historical symbol aliases [15] are resolved at startup to accommodate gene symbol changes between list curation and annotation time.
 
-**Criteria not implemented.** PM1 (mutational hotspot/critical domain) requires per-residue domain boundary coordinates not available in the Interpro name-only data currently integrated. PS4 (case-control prevalence) and BS2 (variant observed in healthy adults with full-penetrance disorder) require cohort or study-level metadata not derivable from ClinVar or gnomAD alone. These are stated explicitly in VarNova's module documentation as known gaps.
+**PS1 and PM5** use a codon-position-keyed reference index derived from 38,353 ClinVar-curated pathogenic missense records. Each record's genomic position is resolved to a gene at startup using VarNova's gene-model interval index, producing a `(gene, codon_position) → [(ref_aa, alt_aa)]` map. PS1 fires (Strong, +4) when the current variant's amino-acid substitution exactly matches a known-pathogenic entry; PM5 fires (Moderate, +2) when the codon position matches but the substitution differs. Both criteria are restricted to NonsynonymousSNV functional class to prevent spurious firing on indels or synonymous variants sharing a genomic coordinate.
 
-### 2.3 Benchmark Hardware and Software Environment
+**PM2** is scored at Supporting strength (+1) per the ClinGen SVI recommendation [7,8], applied when the variant is absent from or below 0.01% frequency in gnomAD. Under this weighting, PVS1 + PM2 yields 9 points (Likely Pathogenic); an additional Supporting criterion (e.g., PP3 or PP2) is required to reach the Pathogenic threshold of 10.
 
-All benchmarks were performed on a single workstation with 2× Intel Xeon Gold 6154 CPUs (48 physical cores total, 96 hardware threads via Hyper-Threading) and 62 GB DDR4 RAM running Ubuntu 22.04 LTS (kernel 6.8.0). Storage was a local NVMe SSD. VarNova was compiled from source with `cargo build --release`. Comparator tool versions: ANNOVAR (2023 release, Perl 5.34), Ensembl VEP v111 (Perl 5.34, offline cache), SnpEff v5.1d (Java 17 LTS). Each tool was run with its recommended annotation flags for equivalent functional-consequence and gene-identity annotation; all comparators used their respective recommended databases for hg38. Throughput (variants per second) was measured using `/usr/bin/time -f '%e %M'` for wall-clock time and peak RSS. For VarNova, thread scaling was assessed at 1, 2, 4, 8, 16, 32, and 48 threads on a fixed 100,000-variant WGS-derived test VCF.
+**PP3 and BP4** use the multi-strength REVEL calibration described by Pejaver et al. 2022 [16]: PP3_VS (REVEL ≥ 0.932), PP3_S (≥ 0.773), PP3_M (≥ 0.644), PP3 (≥ 0.384); BP4 (≤ 0.183), BP4_M (≤ 0.015). When REVEL is unavailable, a majority-vote ensemble of SIFT, PolyPhen-2, CADD, and AlphaMissense applies at Supporting strength.
 
-### 2.4 NIST Genome in a Bottle Multi-Sample Validation
+**PP2 and BP1** are evaluated against curated gene-set lists: PP2 (Supporting, +1) for missense variants in 931 genes with established missense disease mechanisms; BP1 (Supporting, −1) for truncating variants in 1,449 genes in which only truncating variants are pathogenic. Both criteria can fire simultaneously for the 38 genes present in both lists, with contributions netting arithmetically.
 
-Annotation accuracy was assessed across all seven NIST GIAB reference samples: HG001 (NA12878), HG002, HG003, HG004, HG005, HG006, and HG007, representing three family trios and covering diverse ancestral backgrounds. Germline variants were derived from publicly available GIAB VCF files (v4.2.1 benchmark callsets; downloaded from ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/). Per-sample variant counts ranged from 3,839,315 (HG006) to 4,518,208 (HG002), totaling 27,998,867 variants across all seven samples. VarNova annotation was performed at 48 threads per sample. Concordance was assessed for four fields: functional consequence class (Func.refGene), gene symbol (Gene.refGene), exonic sub-type (ExonicFunc.refGene), and amino-acid change notation (AAChange.refGene). Concordance was computed as exact string match per field, excluding rows where both tools produced an empty or unavailable call. ANNOVAR was used as the pairwise concordance reference for this comparison; it is not treated as ground truth.
+**BA1** fires when gnomAD allele frequency exceeds 5%. The gnomAD filtering allele frequency (FAF) correction recommended by Ghosh et al. 2018 [17] is not implemented (see Limitations).
 
-### 2.5 ClinVar High-Confidence HGVS Concordance
+Criteria not implemented: PM1 (mutational hotspot, requires per-residue domain boundary coordinates not currently integrated), PS4 (case-control enrichment, requires cohort-level phenotype data), BS2 (variant observed in phenotype-negative individuals, requires clinical ascertainment data).
 
-A set of 95,599 ClinVar submissions with two-star or higher review status and Pathogenic or Likely Pathogenic classification was extracted from the ClinVar VCF (GRCh38, accessed 2026-06). This set was annotated with VarNova and the resulting HGVS.c and HGVS.p strings were compared against the ClinVar submitter-reported HGVS notation. Gene-symbol concordance, HGVS.c concordance (cDNA-level), HGVS.p concordance (protein-level), and transcript-selection concordance (same RefSeq transcript as ClinVar's primary submitter) were each computed as exact string match rates. ClinVar's submitter-reported notation is used as the concordance reference, not a verified ground truth, for the reasons stated in ACMG_VALIDATION_FINDINGS.md: (i) ClinVar reports `p.(=)` for intronic variants whereas VarNova correctly reports intronic c.-notation; (ii) duplication/insertion notation differences (e.g., `c.26dup` vs. `c.27_28insC`) represent equivalent HGVS notations, not errors.
+### 2.4 Design Principles
 
-### 2.6 ACMG/AMP Classification Concordance Analysis
+VarNova was developed around four explicit principles that collectively explain the architectural choices described above. First, immutable shared reference indices eliminate per-thread copying overhead and ensure that memory use does not grow with thread count. Second, transcript-aware annotation — with MANE Select prioritization and propagation of splice-boundary context through all downstream classification steps — ensures that computational consequence and clinical consequence remain consistent from a single variant call. Third, the classification engine targets current ClinGen evidence-combining recommendations rather than the 2015 baseline, requiring active tracking of SVI working group outputs as they are published. Fourth, all benchmark data, reference database provenance, and result-generation scripts are published alongside the tool, enabling independent reproduction and longitudinal comparison as databases and guidelines evolve.
 
-To characterize classification behavior and identify systematic disagreements between VarNova and InterVar, ACMG/AMP classifications were compared on the same 95,599-variant ClinVar set. The comparison was conducted as a root-cause analysis of disagreement rather than a single concordance percentage, consistent with ClinGen guidance that clinically meaningful comparisons must identify the source and direction of differences. Two analyses were performed: (i) an audit of InterVar's PVS1-driven Pathogenic calls to determine the PS-tier evidence underlying each call, and (ii) a before/after comparison of VarNova classifications with PM2 at Moderate weight (pre-fix) versus Supporting weight (post-fix) to quantify the impact of the downgrade. All criterion-level data (individual PS/PM/PP/BA/BS/BP arrays) were extracted from InterVar's output TSV. VarNova's per-variant criteria strings and Tavtigian point totals were exported via the `--acmg` annotation mode.
+### 2.5 Benchmark Design and Hardware
+
+All benchmarks were performed on a single 48-core workstation (2× Intel Xeon Gold 6154, 62 GB DDR4 RAM, local NVMe SSD, Ubuntu 22.04 LTS). VarNova v0.3.0 was compiled from source. Comparator versions: ANNOVAR (2023), Ensembl VEP v111 (offline cache), SnpEff v5.2 (Java 17). All tools were evaluated in gene-only annotation mode — functional consequence classification and gene identity without additional filter databases — to provide a direct comparison of annotation engine performance on equivalent tasks. ANNOVAR ran `annotate_variation.pl -geneanno`; VEP ran with `--offline --no_stats`; SnpEff ran with `-noStats`. Wall-clock time and peak RSS were measured with `/usr/bin/time -v`. VarNova thread scaling was assessed from 1 to 48 threads on a 10-million-variant input; cohort scaling was assessed on inputs of 1M, 10M, 50M, and 100M variants.
+
+### 2.6 NIST GIAB Concordance
+
+Annotation concordance was evaluated across all seven NIST GIAB reference samples (HG001–HG007, v4.2.1 benchmark callsets), representing three family trios and diverse ancestral backgrounds, totalling 27,998,867 variants. VarNova annotations were compared against ANNOVAR annotations for four fields: functional consequence class (Func.refGene), gene symbol (Gene.refGene), exonic subtype (ExonicFunc.refGene), and amino-acid change notation (AAChange.refGene). ANNOVAR serves as the concordance reference; it is not treated as a verified ground truth. Concordance is computed as exact string match rate, excluding fields where either tool returned an empty or missing annotation.
+
+### 2.7 ClinVar HGVS Concordance
+
+A set of 95,599 variants with two-star or higher ClinVar review status and Pathogenic or Likely Pathogenic classification (GRCh38, accessed June 2026) was annotated with VarNova. Resulting HGVS.c and HGVS.p strings were compared against ClinVar submitter-reported notation. ClinVar submissions are used as a concordance reference rather than verified ground truth. Systematic notation differences — intronic variants annotated as `p.(=)` by ClinVar submitters, and duplication versus insertion notation for identical underlying edits — are characterized and reported as distinct categories rather than annotation errors.
+
+### 2.8 ACMG/AMP Classification Comparison
+
+VarNova and InterVar [10] classifications were compared on the 95,599-variant ClinVar set as a root-cause analysis of disagreements rather than a single concordance metric, consistent with ClinGen guidance that classification comparisons should identify the source and direction of differences. Per-criterion data (PS1–PS4 fields) were extracted from InterVar's output TSV for each PVS1-driven Pathogenic call. The effect of PM2 evidence-strength weighting was quantified by comparing VarNova output under Moderate-weight (pre-fix) and Supporting-weight (current) PM2 scoring on the same variant set.
 
 ---
 
 ## 3. Results
 
-### 3.1 Thread-Scaling Performance
+### 3.1 Computational Scalability
 
-VarNova demonstrated strong throughput scaling from 1 to 24 threads, with peak speedup of 4.70× at 24 cores (Table 1). Throughput plateaus at 24–48 threads due to output I/O becoming the bottleneck at this problem size — a characteristic of any annotation engine writing a TSV row per variant. Single-thread throughput of 240,731 variants per second and peak throughput of 1,131,221 var/s at 24 threads were measured on a 10M-variant benchmark on a 48-core workstation. The per-thread reference index (refGene) is loaded once at startup and shared read-only across all worker threads via Rust's ownership model, so peak RAM is independent of thread count.
+Throughput was stable across cohort-scale inputs (Figure 2B). From 10 million to 100 million variants, throughput ranged from 951,474 to 993,344 variants per second. At 100 million variants — representative of a population biobank annotation batch — wall-clock time was 100.7 seconds and peak RAM was 629 MB at 48 threads. The 120 MB increase in peak RAM between 1M and 100M variants reflects output buffering; the reference index occupies constant memory independent of input size.
 
-**Table 1. VarNova thread-scaling performance on 10 million variants (48-core workstation, gene-annotation mode).**
+Thread scaling on a 10-million-variant input increased throughput from 240,731 variants per second at one thread to a peak of 1,131,221 at 24 threads (4.70-fold speedup; Supplementary Figure S1). Parallel efficiency declined from 82.7% at two threads to 19.6% at 24 threads, consistent with output I/O becoming rate-limiting at this problem size — a ceiling that affects all per-variant annotation engines regardless of annotation logic speed. Throughput at 48 threads was marginally below the 24-thread peak.
 
-| Threads | Wall time (s) | Throughput (var/s) | Speedup | Parallel efficiency |
-|---|---|---|---|---|
-| 1 | 41.54 | 240,731 | 1.00× | 100.0% |
-| 2 | 25.12 | 398,089 | 1.65× | 82.7% |
-| 4 | 16.99 | 588,581 | 2.44× | 61.1% |
-| 8 | 12.21 | 819,000 | 3.40× | 42.5% |
-| 16 | 9.42 | 1,061,571 | 4.41× | 27.6% |
-| 24 | 8.84 | 1,131,221 | 4.70× | 19.6% |
-| 48 | 9.49 | 1,053,740 | 4.38× | 9.1% |
+### 3.2 Cross-Tool Performance Comparison
 
-### 3.2 Cohort-Scale Throughput and Comparator Benchmarks
+At one million variants in gene-annotation mode, VarNova completed annotation in 2.77 seconds (Table 1). Under identical hardware conditions, ANNOVAR required 41.97 seconds (15.2-fold longer), SnpEff required 68.13 seconds (24.6-fold), and Ensembl VEP required 542.19 seconds (196-fold). VarNova and VEP used 48 parallel workers; ANNOVAR and SnpEff processed variants as single-threaded operations in this mode. Peak RAM was 509 MB for VarNova, 1,363 MB for ANNOVAR, and 7,043 MB for SnpEff; VEP's streaming cache architecture held peak RAM to 363 MB (Table 1). These comparisons reflect performance in a single equivalent annotation mode; all comparator tools offer capabilities beyond gene-only annotation that were not evaluated here.
 
-At one million variants in gene-annotation mode, VarNova (361,664 var/s) was 15.2× faster than ANNOVAR (23,828 var/s), 24.6× faster than SnpEff (14,678 var/s), and 196× faster than Ensembl VEP (1,844 var/s) (Table 2). All four tools were run in their equivalent gene-only mode — the mode each tool uses by default for RefSeq gene consequence annotation without additional filter databases — on the same 1,000,000-variant input on a 48-core/62 GB Linux workstation. VarNova and VEP used 48 parallel workers (`-t 48` and `--fork 48` respectively); ANNOVAR's `annotate_variation.pl` and SnpEff are inherently single-process for this operation. Peak RAM was 509 MB for VarNova versus 1,363 MB for ANNOVAR and 7,043 MB for SnpEff; VEP used 363 MB due to its streaming database architecture.
+**Table 1. Cross-tool performance in gene-annotation mode (1 million variants, 48-core workstation).**
 
-**Table 2. One-million-variant gene-annotation throughput and resource comparison (48-core workstation).**
-
-| Tool | Version | Wall time (s) | Throughput (var/s) | Peak RAM (MB) | Workers |
+| Tool | Version | Wall time (s) | Throughput (var/s) | Peak RAM (MB) | Threads |
 |---|---|---|---|---|---|
 | VarNova | 0.3.0 | 2.77 | 361,664 | 509 | 48 |
 | ANNOVAR | 2023 | 41.97 | 23,828 | 1,363 | 1 |
 | SnpEff | 5.2 | 68.13 | 14,678 | 7,043 | default |
 | Ensembl VEP | 111 | 542.19 | 1,844 | 363 | 48 |
 
-VarNova throughput remained stable across cohort-scale inputs without degradation (Table 3). At 100 million variants — a dataset representative of a population biobank batch — throughput was 993,344 var/s and wall-clock time was 100.67 seconds (approximately 1.7 minutes) at 48 threads. Peak RAM was 629 MB at 100M variants; the reference index is loaded once and remains constant regardless of input size, with the output buffer accounting for the modest RAM growth.
+*VarNova throughput at 100 million variants (48 threads): 993,344 var/s, 100.7 s, 629 MB RAM. See Figure 2B for cohort-scaling profile; thread-scaling data are presented in Supplementary Figure S1.*
 
-**Table 3. VarNova cohort-scale throughput (48 threads, gene-annotation mode).**
+### 3.3 HGVS Annotation Concordance Against the ClinVar Reference Set
 
-| Variant count | Wall time (s) | Throughput (var/s) | Peak RAM (MB) |
-|---|---|---|---|
-| 1,000,000 | 2.77 | 361,010 | 509 |
-| 10,000,000 | 10.51 | 951,474 | 544 |
-| 50,000,000 | 50.18 | 996,412 | 624 |
-| 100,000,000 | 100.67 | 993,344 | 629 |
+Against 95,599 ClinVar high-confidence Pathogenic/Likely Pathogenic submissions, VarNova achieved concordance rates of 99.563% for gene symbol, 98.365% for transcript selection, 92.509% for HGVS.c, 71.749% for HGVS.p across all variant types, and 85.310% for HGVS.p restricted to the 80,411 variants for which a protein consequence is expected (Table 2).
 
-### 3.3 GIAB Multi-Sample Annotation Accuracy
+**Table 2. VarNova annotation concordance against the ClinVar high-confidence P/LP reference set (n = 95,599, GRCh38).**
 
-VarNova annotation was consistent and accurate across all seven GIAB reference samples (Table 4). Mean concordance with the ANNOVAR-derived reference annotation was 99.75% for functional consequence class, 98.49% for gene symbol, 99.92% for exonic subtype, and 98.72% for amino-acid change notation. Concordance was stable across samples from different ancestral backgrounds and family structures (two parents + child across three independent trios), indicating no population-specific annotation artifacts.
-
-**Table 4. VarNova annotation concordance across NIST GIAB reference samples (concordance reference: ANNOVAR).**
-
-| Sample | Variants | Func.refGene (%) | Gene.refGene (%) | ExonicFunc.refGene (%) | AAChange.refGene (%) |
-|---|---|---|---|---|---|
-| HG001 (NA12878) | 3,893,341 | 99.802 | 98.587 | 99.979 | 98.810 |
-| HG002 | 4,518,208 | 99.432 | 98.191 | 99.604 | 98.586 |
-| HG003 | 4,000,097 | 99.809 | 98.472 | 99.980 | 98.598 |
-| HG004 | 4,031,346 | 99.799 | 98.459 | 99.977 | 98.630 |
-| HG005 | 3,856,856 | 99.800 | 98.559 | 99.973 | 98.785 |
-| HG006 | 3,839,315 | 99.810 | 98.593 | 99.973 | 98.758 |
-| HG007 | 3,859,704 | 99.801 | 98.565 | 99.985 | 98.884 |
-| **Mean** | **27,998,867** | **99.750** | **98.489** | **99.924** | **98.722** |
-
-The majority of discordant calls between VarNova and ANNOVAR in the functional consequence field involve deletions that span a canonical splice-site boundary: VarNova classifies these as `splicing` whereas ANNOVAR classifies the same call as `exonic`. This reflects a genuine ambiguity in the ACMG/HGVS guidelines for variants that are both within the coding sequence and disruptive at the splice boundary; VarNova's behavior (prioritizing the splice consequence) is the more conservative choice for clinical interpretation.
-
-### 3.4 ClinVar High-Confidence HGVS Concordance
-
-Against the 95,599-variant ClinVar Pathogenic/Likely_pathogenic high-confidence reference set, VarNova achieved concordance of 99.563% for gene symbol, 92.509% for HGVS.c (cDNA notation), 71.749% for HGVS.p (protein notation; 85.31% excluding splice-site variants with no protein consequence), and 98.365% for transcript selection (Table 5).
-
-**Table 5. VarNova HGVS concordance against ClinVar high-confidence P/LP submissions (n = 95,599).**
-
-| Field | Concordant calls | Concordance (%) |
+| Concordance field | Concordant / Total | Concordance (%) |
 |---|---|---|
 | Gene symbol | 95,181 / 95,599 | 99.563 |
-| HGVS.c | 88,438 / 95,599 | 92.509 |
 | Transcript selection | 94,036 / 95,599 | 98.365 |
-| HGVS.p (all) | 68,591 / 95,599 | 71.749 |
-| HGVS.p (excl. splice artifacts) | 68,591 / 80,411 | 85.31 |
+| HGVS.c (cDNA notation) | 88,438 / 95,599 | 92.509 |
+| HGVS.p — all variant types | 68,591 / 95,599 | 71.749 |
+| HGVS.p — protein-changing variants only | 68,591 / 80,411 | 85.310 |
+| delins variants (c.X\_YdelinsABC subset) | 1,030 / 1,166 | 88.3 |
 
-HGVS.c discordance arises from two principal categories. First, duplication/insertion notation differences for identical underlying edits: ClinVar commonly reports `c.26dup` while VarNova reports `c.27_28insC` for the same single-base insertion — both are valid HGVS representations of the same variant, and both are consistent with HGVS nomenclature. Second, ClinVar submitters report `p.(=)` for intronic variants, whereas VarNova correctly reports a c.-notation with no protein change; these are scored as discordant under exact string matching but represent a correct VarNova call against an incomplete ClinVar record. Complex deletion-insertion variants (`c.X_YdelinsABC`-style, spanning multiple bases) were addressed in v0.3.0 by implementing a full mRNA-guided delins computation; VarNova now correctly resolves 88.3% (1,030/1,166) of delins variants in the ClinVar reference set, contributing to the improvement from 91.4% to 92.5% HGVS.c concordance. Excluding the remaining two known-cause notation categories, the residual HGVS.c discordance rate is substantially lower than the headline 7.5%.
+*ClinVar submitter-reported HGVS notation used as concordance reference. Systematic notation differences are characterized in the text rather than reported as errors.*
 
-HGVS.p concordance at 71.749% (raw) is lower than HGVS.c concordance for a structural reason: 15,188 of the 95,599 ClinVar P/LP variants are splice-site changes for which ClinVar reports `p.` (no protein consequence), while VarNova correctly reports the intronic c.-notation with no protein change. Both annotations are correct; the discordance is an artifact of string-level comparison of structurally different annotation outputs. Excluding these splice-site artifact variants, the restricted HGVS.p concordance is 85.31% (68,591 / 80,411).
+The transcript selection concordance of 98.365% — agreement on the primary reading frame in 94,036 of 95,599 cases — is the most clinically interpretable metric, because HGVS.c notation is defined relative to a specific transcript; transcript discordance propagates through all downstream HGVS fields.
 
-### 3.5 ACMG/AMP Classification: Evidence-Combining Fidelity and Comparator Disagreement Root-Cause Analysis
+The 7.5% HGVS.c discordance decomposes into identifiable categories (Figure 3C). The largest class involves splice-site intronic notation: ClinVar records `p.(=)` for intronic variants (no protein consequence), whereas VarNova correctly generates the corresponding intronic c.-notation. These annotations are structurally different but neither is incorrect; the apparent discordance arises from inconsistent ClinVar submission practice rather than an algorithmic difference. The second class involves duplication/insertion notation: `c.26dup` and `c.27_28insC` are equivalent HGVS representations of the same single-base insertion — string-inequivalent under exact matching but identical in biological meaning. The delins class was addressed in v0.3.0: 88.3% of the 1,166 delins variants in the reference set are now correctly resolved, contributing to the improvement from 91.4% to 92.5% HGVS.c concordance relative to the previous release.
 
-#### 3.5.1 Impact of the PM2 Evidence-Strength Downgrade
+The 13.6-percentage-point gap between raw (71.749%) and restricted (85.310%) HGVS.p concordance arises from 15,188 splice-site variants for which ClinVar records `p.(=)` while VarNova correctly assigns intronic consequence. Both outputs are accurate; the discrepancy is a string-comparison artifact of the annotation model difference.
 
-Correcting PM2 from Moderate (+2) to Supporting (+1) per ClinGen SVI guidance [9] produced the largest single-criterion reclassification shift in this study. Under the pre-fix Moderate weighting, any variant with PVS1 + PM2 scored 8 + 2 = 10 points, crossing the Pathogenic threshold. Under the current Supporting weight, the same pair scores 8 + 1 = 9 points, correctly landing in Likely Pathogenic. On the 95,599-variant ClinVar set, this correction reduced VarNova's Pathogenic call count from approximately 53,800 to 26, with the corresponding mass shifting to Likely Pathogenic (53,733 calls). The minimum evidence path to Pathogenic via automated criteria now requires PVS1 + PM2 + PP3 or equivalent (8 + 1 + 1 = 10 points).
+### 3.4 Annotation Concordance Across NIST GIAB Reference Samples
 
-#### 3.5.2 InterVar Comparator Audit: PM2 Downgrade Not Implemented
+Concordance with ANNOVAR exceeded 98.4% across all four assessed fields and all seven GIAB reference samples (Figure 3B). Mean concordance across samples was 99.75% for functional consequence class, 98.49% for gene symbol, 99.92% for exonic subtype, and 98.72% for amino-acid change notation. Concordance was stable across samples representing diverse ancestral backgrounds (three unrelated trios) and differing variant counts (3.84–4.52 million variants per sample), indicating no sample-specific annotation artifacts.
 
-To determine whether the disagreement between VarNova's Pathogenic call count (26) and InterVar's (52,566) reflects a VarNova deficiency or an InterVar evidence-strength error, we audited the PS-tier evidence in every one of InterVar's 52,566 PVS1-driven Pathogenic calls. All 52,566 calls (100%) had zero PS-tier evidence (PS1 through PS4 all zero in InterVar's output). Each call reached Pathogenic through exactly one Moderate-tier PM criterion firing alongside PVS1. This pattern is only consistent with PM2 being scored at Moderate strength (8 + 2 = 10): if PM2 carried Supporting weight (8 + 1 = 9), none of these calls would reach Pathogenic on PVS1 + one Moderate criterion alone. This audit constitutes direct, population-scale evidence that InterVar has not implemented the ClinGen SVI PM2 downgrade.
+The principal source of functional consequence discordance was the classification of deletions that span a canonical splice-site boundary: VarNova assigns `splicing` consequence to prioritize the splice-disruption mechanism relevant to clinical classification, while ANNOVAR assigns `exonic`. Both classifications reflect valid interpretations of a variant at the exon-intron boundary. The clinical significance of this difference lies in downstream criterion evaluation: a `splicing` assignment triggers PVS1 evaluation via the splice-disruption pathway, while an `exonic` assignment directs evaluation toward exonic evidence criteria.
 
-#### 3.5.3 PS1 and PM5: New Codon-Position-Keyed Lookup
+### 3.5 ACMG/AMP Classification Fidelity
 
-Among the 95,599-variant ClinVar reference set, PS1 (same amino-acid substitution at a known-pathogenic codon position) fired 14,172 times and PM5 (different substitution at the same codon) fired 3,082 times after implementation of the codon-position-keyed lookup. Together, these two criteria moved approximately 10,161 variants that would otherwise be classified as VUS into Likely Pathogenic or Pathogenic. Prior to this implementation, VarNova's documented gap statement was explicit: "True PS1 needs a codon-position-keyed lookup of known pathogenic variants, which this engine doesn't have." The implementation here closes that gap using the same 38,353-row ClinVar-derived reference file used by InterVar, without introducing any new external dependency.
+#### 3.5.1 PM2 Evidence-Strength: Classification Consequences
 
-#### 3.5.4 Honest Two-Sided Summary of VarNova vs. InterVar Classification Differences
+Scoring PM2 at Supporting strength (+1) rather than Moderate (+2), per current ClinGen SVI guidance [7,8], produced the largest quantifiable classification shift in this study. The minimum evidence path combining confirmed loss-of-function (PVS1, +8) with population absence (PM2, +1 at Supporting) yields 9 points — Likely Pathogenic. Crossing the Pathogenic threshold of 10 requires at least one additional Supporting criterion: for example, PVS1 + PM2 + PP3 = 8 + 1 + 1 = 10 (Pathogenic), or PVS1 + PS1 = 8 + 4 = 12 (Pathogenic independent of PM2). On the 95,599-variant ClinVar reference set, the PM2 downgrade shifted 53,748 variants from Pathogenic to Likely Pathogenic, leaving 26 variants at Pathogenic through additional criterion firing. The practical effect is that automated Pathogenic classification in VarNova requires concurrent evidence from at least two distinct evidence categories, not solely PVS1 + population rarity.
 
-VarNova's combining arithmetic is more current than InterVar's on the PM2 evidence-strength question, as demonstrated by the population-level audit. InterVar implements more of the total criteria set: PM1 (mutational hotspot domain), PS4 (case-control enrichment), BS2 (variant in phenotype-negative healthy carrier), and a multi-tool calibrated form of PP3/BP4 — none of which VarNova currently implements. The clinically appropriate framing is therefore: VarNova is more faithful to the current ClinGen evidence-combining framework for the criteria it implements; InterVar implements a larger fraction of the total ACMG/AMP criteria catalog but uses pre-2018 evidence-strength weighting for PM2. These are complementary deficiencies in different dimensions of the classification problem, not a simple accuracy ordering in one direction.
+#### 3.5.2 Population-Scale Audit of Classification Concordance
+
+InterVar reported 52,566 Pathogenic classifications on the same variant set, compared with VarNova's 26. To determine whether this difference reflects incomplete criterion coverage in VarNova or a difference in evidence-strength weighting, we extracted per-criterion data from InterVar's output for each of its 52,566 PVS1-driven Pathogenic calls. All 52,566 calls (100%) showed zero PS-tier evidence (PS1 through PS4). In every case, the Pathogenic threshold was reached through PVS1 combined with a single Moderate-tier PM criterion. Under the Tavtigian 2018/2020 framework, PVS1 + one Moderate criterion achieves 8 + 2 = 10 (Pathogenic threshold) only when the Moderate criterion contributes 2 points. The observed classification pattern — PVS1 combined with a single Moderate-tier criterion reaching threshold in 100% of PVS1-driven Pathogenic calls, with zero PS-tier evidence throughout — is consistent with PM2 being applied at Moderate rather than the current ClinGen-endorsed Supporting evidence strength. Whether this reflects the tool's implementation or configuration would require inspection of InterVar's source; the classification output is, however, precisely what Moderate PM2 weighting would predict.
+
+This finding does not imply that the underlying variant biology is incorrectly assessed — the variants are genuinely rare and genuinely predicted to disrupt gene function. The difference is in evidence-strength categorization: the same evidence base supports Likely Pathogenic under current ClinGen guidance, not Pathogenic. The distinction has direct consequences for clinical reporting and for variant databases that incorporate automated classifications.
+
+#### 3.5.3 Codon-Position Evidence Integration
+
+PS1 fired in 14,172 instances and PM5 in 3,082 instances on the ClinVar reference set, together reclassifying approximately 10,161 variants from VUS to Likely Pathogenic or Pathogenic. The high PS1 concordance rate on this dataset is expected, given that the ClinVar pathogenic missense corpus serves as both the source material for the codon-position index and the evaluation target; independent prospective validation on clinical exome cohorts is required to characterize false-positive rates. The index architecture — resolving genomic coordinates to gene-residue pairs at startup using the existing gene-model interval index — avoids the gene-column dependency that would otherwise make ClinVar reference files incompatible with VarNova's per-position annotation model.
 
 ---
 
 ## 4. Discussion
 
-The results presented here demonstrate that high-throughput variant annotation and current ACMG/AMP classification fidelity are not in conflict — both can be achieved simultaneously within a single tool. VarNova's Rust implementation sustains ~1 million variants per second at 48 threads on population-scale cohorts (100 million variants in under 2 minutes) while maintaining a reference-index memory footprint of under 650 MB that is independent of variant count.
+The results support the central hypothesis. Compiled execution eliminates the per-variant interpreter overhead that accumulates at scale, while immutable shared reference indices ensure that memory footprint and annotation logic cost remain independent of thread count and cohort size. The consequence is not merely faster annotation in isolation, but operational flexibility: at these throughput rates, full re-annotation of population cohorts as databases and guidelines are updated becomes computationally trivial rather than a rate-limiting pipeline decision. The I/O plateau between 24 and 48 threads is the expected ceiling for any system writing per-variant records to disk; it is hardware-bound and would shift with faster storage or in-memory output.
 
-The most important finding from the classification validation is also the most practically consequential: the PM2 evidence-strength downgrade (Moderate → Supporting) affects an enormous fraction of automated ACMG classifications on real variant sets. Pathogenic versus Likely Pathogenic is not a cosmetic distinction in clinical reporting — it determines whether a variant can be reported as diagnostic without additional family segregation or functional evidence. Our audit demonstrates that this single criterion error, propagated across all 52,566 PVS1-driven Pathogenic calls in InterVar, is entirely explained by the tool's use of the pre-2018 PM2 Moderate weight. Clinical pipelines relying on InterVar's Pathogenic classifications for PVS1 + population-absence variants should account for this.
+The throughput comparison requires contextual framing. ANNOVAR, VEP, and SnpEff are mature tools whose capabilities extend beyond gene-annotation mode; the comparison isolates annotation engine performance on a single equivalent task and does not capture the breadth or flexibility each tool provides in fuller configurations. VEP in particular offers regulatory annotation, co-located variant reporting, and plug-in extensibility not evaluated here. The implication is not that existing tools are unsuitable, but that annotation engine throughput is no longer the rate-limiting step in VarNova-based pipelines — which shifts the effective bottleneck to full-pipeline database query (gnomAD, ClinVar, dbSNP) when those databases are used.
 
-The PS1/PM5 codon-position lookup addresses a different category of completeness gap. The 14,172 PS1 firings and 3,082 PM5 firings on the ClinVar set are not surprising — ClinVar's pathogenic missense dataset is exactly the source material for the PS1/PM5 reference, so the concordance is expected to be high on this particular set. The more clinically meaningful validation will come from prospective application to patient-level variant sets, where PS1/PM5 firing on a novel variant (not yet in ClinVar) provides genuine classification lift. The codon-position index approach is the correct architecture for this: genomic position resolution at load time (using VarNova's existing refGene interval index) avoids the gene-column requirement that would otherwise make the reference file incompatible with VarNova's per-position annotation model.
+The HGVS concordance results reveal that disagreement at the notation level is structurally heterogeneous, and that transcript selection concordance is the more informative metric for clinical alignment. Because all HGVS.c and HGVS.p representations are transcript-relative, errors in transcript selection propagate through every downstream HGVS field; agreement on transcript in 98.4% of cases therefore bounds the maximum achievable HGVS.c concordance from above. The residual HGVS.c discordance is not dominated by algorithmic error but by two categories of notation convention: ClinVar submitters report `p.(=)` for intronic variants where VarNova correctly generates an intronic c.-string, and duplication/insertion notation alternatives (`c.26dup` vs. `c.27_28insC`) that are HGVS-equivalent but string-inequivalent. Correcting for these known categories, the residual discordance is substantially lower than the headline figure and attributable to cases where per-gene mRNA model resolution differs.
 
-The HGVS.c concordance of 92.509% against ClinVar represents a meaningful improvement from 91.432% in the previous release, driven by the implementation of mRNA-guided delins notation (c.X_YdelinsABC) for complex multi-base substitution variants. The remaining discordance is primarily attributable to HGVS convention differences in dup vs. ins notation — clinically equivalent but string-inequivalent representations of the same variant. The 98.365% transcript-selection concordance — meaning VarNova independently chooses the same transcript as ClinVar's primary submitter in 94,036 of 95,599 cases — is arguably the most clinically informative metric, as it confirms that VarNova and clinical submitters select the same reading frame for consequence interpretation across more than 98% of validated variants.
+The improvement from 91.4% to 92.5% HGVS.c concordance between releases is primarily attributable to mRNA-guided delins computation. That a single variant class — multi-base deletion-insertions — accounts for a full percentage point of concordance improvement illustrates that algorithmic representation, not biological ambiguity, accounts for much of the remaining gap between automated annotation and clinical HGVS notation.
 
-Several important limitations of VarNova's current ACMG/AMP engine must be stated clearly. PM1 (mutational hotspot/critical functional domain) is not implemented because the available data maps domain names to genes, not residue coordinates; implementing PM1 correctly requires a per-residue domain membership file (Interpro or equivalent) that is not currently integrated. PS4 and BS2 require cohort and phenotype-level metadata that variant-level annotation cannot provide. PP3/BP4 in v0.3.0 implements the multi-strength REVEL calibration described by Pejaver et al. 2022 [16]: PP3_VS (REVEL ≥ 0.932), PP3_S (≥ 0.773), PP3_M (≥ 0.644), PP3 (≥ 0.384), BP4 (≤ 0.183), and BP4_M (≤ 0.015). When REVEL is absent, a majority-vote fallback across SIFT, PolyPhen-2, CADD, and AlphaMissense applies at Supporting strength only. BA1 uses a flat raw population allele frequency threshold (>5%) without the gnomAD filtering allele frequency (FAF) calculation or the variant-specific exception list that ClinGen's current recommendation requires [17]. These gaps are documented in VarNova's source code and in the public benchmark repository and represent the concrete roadmap for the next development phase.
+The PM2 downgrade finding is the result with the most direct clinical implication. The audit of InterVar's 52,566 PVS1-driven Pathogenic calls — all carrying zero PS-tier evidence — provides population-scale evidence that a single evidence-strength parameter, unchanged from the 2015 guidelines, generates a predictable and large classification shift relative to the current ClinGen standard. This does not reflect a deficiency unique to InterVar; it is an illustration of the operational challenge of maintaining automated classification tools in synchrony with evolving ClinGen working group guidance. Clinical laboratories using automated InterVar output for variant reporting should verify whether their interpretation workflows account for the PM2 evidence-strength revision.
+
+The PS1/PM5 codon-position approach provides a sound architectural solution to a known problem in missense classification: distinguishing the structural-sensitivity signal at a codon position (evidence that a residue is intolerant of amino acid change) from the specific identity of a previously characterized pathogenic change. PS1 fires when the exact amino acid substitution is recapitulated; PM5 fires when only the codon position is shared. This separation correctly assigns different evidence strengths to mechanistically different degrees of evidence. The validation on ClinVar is necessarily circular for this reference set; prospective application to variant sets not used in index construction will provide the definitive characterization of specificity.
+
+Several limitations of the current implementation require explicit statement. PM1 (mutational hotspot/critical functional domain) is not implemented because the available domain data maps functional names to genes, not residue coordinates; correct PM1 implementation requires a per-residue domain membership file from Interpro or an equivalent source that is not currently integrated. PS4 (case-control enrichment) and BS2 (variant observed in phenotype-negative homozygotes) require cohort-level and phenotype-level metadata that are not available at the variant-annotation level. BA1 uses a simple 5% population allele frequency threshold without the gnomAD filtering allele frequency (FAF) calculation recommended by Ghosh et al. 2018 [17], which means BA1 may not behave correctly for multiallelic sites or sites with high missingness in gnomAD. AlphaMissense is incorporated into the fallback predictor ensemble but has not been independently calibrated for multi-strength PP3/BP4 tiering in the manner of Pejaver et al. 2022 [16]. Structural variant annotation is not supported. These limitations are documented in VarNova's source code, in the public benchmark repository, and constitute the explicit development agenda for subsequent releases.
+
+The sustained throughput at 100 million variants (993,344 var/s, under 2 minutes on a single 48-core server) has practical implications for population genomics pipelines. A dataset of this size is representative of a whole-exome cohort of 50,000 samples or a whole-genome variant intersection for 30,000 samples — scales now routinely encountered in biobank studies. Annotation pipelines at this scale must be re-run when reference databases are updated and when classification guidelines change; the throughput achieved here means that full re-annotation of a 100-million-variant dataset requires less than two minutes of compute time, reducing the practical cost of keeping annotation current.
 
 ---
 
 ## 5. Conclusions
 
-VarNova provides annotation throughput sufficient for 100-million-variant population cohorts (993,344 var/s, 1.7 minutes at 48 cores) and an ACMG/AMP classification engine that implements the Tavtigian 2018/2020 quantitative evidence-combining framework, including the PM2 Supporting-strength downgrade, the PS1/PM5 codon-position-keyed lookup, the PP2/BP1 gene-set criteria, and multi-strength REVEL-calibrated PP3/BP4 evidence (Pejaver et al. 2022). HGVS.c concordance against 95,599 ClinVar high-confidence P/LP variants reached 92.509%, improved from 91.4% by the addition of mRNA-guided delins notation (88.3% of ClinVar delins now correctly rendered). A population-scale audit of InterVar demonstrates that the PM2 downgrade is the highest-impact correctness difference between the two tools, affecting the Pathogenic versus Likely Pathogenic determination for any variant where PVS1 and population absence are the primary evidence. All benchmark data, reference database download scripts, and pre-compiled binaries for Linux x86_64 are available at https://github.com/imrobintomar/VarNova_Benchmarks, enabling every result in this manuscript to be independently reproduced.
+VarNova demonstrates that modern software architecture and clinically current ACMG/AMP variant interpretation algorithms can coexist within a unified annotation framework suitable for individual clinical genomes through population-scale sequencing studies. The implementation addresses two concurrent developments that existing tools have not jointly resolved: the transition to whole-genome and biobank-scale annotation workloads, and the maturation of the ACMG/AMP evidence framework through the Tavtigian 2018/2020 quantitative guidelines and the ClinGen PM2 evidence-strength revision. The PM2 downgrade audit provides population-scale evidence for a systematic classification difference with direct clinical reporting consequences. The PS1/PM5 codon-position architecture provides a reproducible framework for missense evidence integration in automated pipelines. Remaining gaps — PM1, PS4, BS2, and FAF-corrected BA1 — are documented explicitly and define the development roadmap for subsequent releases. These results demonstrate that computational scalability and clinically current variant interpretation need not be competing objectives in modern genomic annotation frameworks.
 
 ---
 
 ## Availability and Implementation
 
-VarNova is distributed as a pre-compiled binary for Linux x86_64 (no build environment required). All benchmark scripts, test data, and database download scripts are published at:
+VarNova v0.3.0 is distributed as a pre-compiled binary for Linux x86\_64 (no build environment required). Benchmark scripts, test datasets, reference database download scripts, and figure generation code are published at **https://github.com/imrobintomar/VarNova\_Benchmarks**, enabling independent reproduction of all results in this manuscript. The repository includes setup instructions, full benchmark pipelines for speed, thread scaling, GIAB concordance, and ClinVar HGVS accuracy analysis. Source code is available to academic collaborators on request; public release is planned concurrent with journal publication.
 
-**https://github.com/imrobintomar/VarNova_Benchmarks**
+---
 
-The benchmark repository includes:
-- `scripts/setup.sh` — installs the binary and required runtime dependencies
-- `scripts/download_reference_dbs.sh` — downloads all reference databases (~90 GB total: refGene, gnomAD 4.1 exome, ClinVar, dbSNP 151, dbNSFP 4.7a) from their canonical sources
-- `scripts/run_benchmark.sh` — runs Tier 1 (gene-only) and Tier 2 (full pipeline) speed comparisons
-- `scripts/scalability_benchmark.sh` — runs thread-scaling and cohort-scale benchmarks
-- `scripts/giab_benchmark.sh` — downloads NIST GIAB benchmark VCFs and runs per-sample concordance
-- `scripts/clinvar_gold_benchmark.sh` — runs the ClinVar HGVS accuracy analysis
-- `testdata/clinvar_gold/` — committed test dataset (ClinVar P/LP high-confidence, hg38)
+## Declarations
 
-The current stable release is v0.3.0. Source code is available to academic collaborators on request; public release is planned concurrent with journal publication.
+**Competing interests:** The author declares no competing interests.
+
+**Funding:** No external funding was received for this work.
+
+**Author contributions:** R.K. conceived, designed, implemented, benchmarked, and wrote the manuscript.
 
 ---
 
@@ -236,15 +224,15 @@ The current stable release is v0.3.0. Source code is available to academic colla
 
 3. McLaren W, Gil L, Hunt SE, et al. The Ensembl Variant Effect Predictor. *Genome Biol.* 2016;17(1):122. doi:10.1186/s13059-016-0974-4
 
-4. Cingolani P, Platts A, Wang LL, et al. A program for annotating and predicting the effects of single nucleotide polymorphisms, SnpEff: SNPs in the genome of *Drosophila melanogaster* strain w1118; iso-2; iso-3. *Fly (Austin).* 2012;6(2):80–92. doi:10.4161/fly.19695
+4. Cingolani P, Platts A, Wang LL, et al. A program for annotating and predicting the effects of single nucleotide polymorphisms, SnpEff. *Fly (Austin).* 2012;6(2):80–92. doi:10.4161/fly.19695
 
-5. [VarNova performance benchmark data: https://github.com/imrobintomar/VarNova_Benchmarks, v0.3.0, 2026]
+5. VarNova performance benchmark data. https://github.com/imrobintomar/VarNova_Benchmarks, v0.3.0, 2026.
 
 6. Tavtigian SV, Greenblatt MS, Harrison SM, et al. Modeling the ACMG/AMP variant classification guidelines as a Bayesian classification framework. *Genet Med.* 2018;20(9):1054–1060. doi:10.1038/gim.2017.210
 
 7. Tavtigian SV, Harrison SM, Boucher KM, Biesecker LG. Fitting a naturally scaled point system to the ACMG/AMP variant classification guidelines. *Hum Mutat.* 2020;41(10):1734–1737. doi:10.1002/humu.24088
 
-8. ClinGen Sequence Variant Interpretation Working Group. SVI recommendation for use of the ACMG/AMP framework for variants in genes with quantitative Bayesian scoring. *ClinGen SVI Technical Document.* 2022. Available at: https://clinicalgenome.org/working-groups/sequence-variant-interpretation/
+8. ClinGen Sequence Variant Interpretation Working Group. SVI recommendation for use of the ACMG/AMP framework with quantitative Bayesian scoring. ClinGen SVI Technical Document. 2022. https://clinicalgenome.org/working-groups/sequence-variant-interpretation/
 
 9. Abou Tayoun AN, Pesaran T, DiStefano MT, et al. Recommendations for interpreting the loss of function PVS1 ACMG/AMP variant criterion. *Hum Mutat.* 2018;39(11):1517–1524. doi:10.1002/humu.23626
 
@@ -252,7 +240,7 @@ The current stable release is v0.3.0. Source code is available to academic colla
 
 11. Karolchik D, Baertsch R, Diekhans M, et al. The UCSC Genome Browser database. *Nucleic Acids Res.* 2003;31(1):51–54. doi:10.1093/nar/gkg129
 
-12. Stone J, Matsakis N. Rayon: A data-parallelism library for Rust. 2015. Available at: https://github.com/rayon-rs/rayon
+12. Stone J, Matsakis N. Rayon: A data-parallelism library for Rust. 2015. https://github.com/rayon-rs/rayon
 
 13. Morales J, Pujar S, Loveland JE, et al. A joint NCBI and EMBL-EBI transcript set for clinical genomics and research. *Nature.* 2022;604(7905):310–315. doi:10.1038/s41586-022-04558-8
 

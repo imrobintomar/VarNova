@@ -13,3 +13,7 @@ rustc-hash   = { workspace = true }
 noodles-tabix = "0.61"
 noodles-bgzf  = "0.46"
 noodles-core  = "0.19"
+rust-lapper   = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

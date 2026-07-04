@@ -735,6 +735,7 @@ mod tests {
             info:   None,
             tumor_vaf: None,
             vcf_original: None,
+            sv_type: None, sv_end: None, sv_len: None,
         };
 
         // manual verification:
@@ -791,6 +792,7 @@ mod tests {
             info: None,
             tumor_vaf: None,
             vcf_original: None,
+            sv_type: None, sv_end: None, sv_len: None,
         };
         let result = classify_coding_indel(&ins, &tx, &db, 1).unwrap();
         assert_eq!(result.func, FuncClass::NonframeshiftInsertion);
@@ -806,6 +808,7 @@ mod tests {
             info: None,
             tumor_vaf: None,
             vcf_original: None,
+            sv_type: None, sv_end: None, sv_len: None,
         };
         let result = classify_coding_indel(&del, &tx, &db, 1).unwrap();
         assert_eq!(result.func, FuncClass::NonframeshiftDeletion);
@@ -834,6 +837,7 @@ mod tests {
             chrom: "1".to_string(), start: 150, end: 150,
             ref_al: "-".to_string(), alt_al: "AGG".to_string(),
             info: None, tumor_vaf: None, vcf_original: None,
+            sv_type: None, sv_end: None, sv_len: None,
         };
         let result = classify_coding_indel(&ins, &tx, &db, 1).unwrap();
         // coding-strand bases must be the reverse complement of genomic ALT "AGG" → "CCT"
@@ -863,6 +867,7 @@ mod tests {
             chrom: "1".to_string(), start: 148, end: 150,
             ref_al: "AAA".to_string(), alt_al: "-".to_string(),
             info: None, tumor_vaf: None, vcf_original: None,
+            sv_type: None, sv_end: None, sv_len: None,
         };
         let result = classify_coding_indel(&del, &tx, &db, 1).unwrap();
         // HGVS ranges must be ascending (lower cds position first). The
@@ -899,6 +904,7 @@ mod tests {
             chrom: "1".to_string(), start: 103, end: 103,
             ref_al: "-".to_string(), alt_al: "G".to_string(),
             info: None, tumor_vaf: None, vcf_original: None,
+            sv_type: None, sv_end: None, sv_len: None,
         };
         let result = classify_coding_indel(&ins, &tx, &db, 1).unwrap();
         // The anchor (last base before the gap) is cds4, so the flanking
@@ -935,6 +941,7 @@ mod tests {
             chrom: "1".to_string(), start: 103, end: 103,
             ref_al: "-".to_string(), alt_al: "C".to_string(),
             info: None, tumor_vaf: None, vcf_original: None,
+            sv_type: None, sv_end: None, sv_len: None,
         };
         let result = classify_coding_indel(&ins, &tx, &db, 1).unwrap();
         assert!(result.detail.contains("c.9dupC"), "detail was: {}", result.detail);
@@ -964,6 +971,7 @@ mod tests {
             chrom: "1".to_string(), start: 103, end: 104,
             ref_al: "CC".to_string(), alt_al: "-".to_string(),
             info: None, tumor_vaf: None, vcf_original: None,
+            sv_type: None, sv_end: None, sv_len: None,
         };
         let result = classify_coding_indel(&del, &tx, &db, 1).unwrap();
         assert!(result.detail.contains("c.8_9del"), "detail was: {}", result.detail);
@@ -991,6 +999,7 @@ mod tests {
             chrom: "1".to_string(), start: 105, end: 105,
             ref_al: "T".to_string(), alt_al: "C".to_string(),
             info: None, tumor_vaf: None, vcf_original: None,
+            sv_type: None, sv_end: None, sv_len: None,
         };
         let result = classify_coding_snv(&variant, &tx, &db).unwrap();
         // ClinVar's own Name-field convention uses 'p.Leu2=' for a
@@ -1021,6 +1030,7 @@ mod tests {
             chrom: "1".to_string(), start: 113, end: 113,
             ref_al: "C".to_string(), alt_al: "T".to_string(),
             info: None, tumor_vaf: None, vcf_original: None,
+            sv_type: None, sv_end: None, sv_len: None,
         };
         let result = classify_coding_snv(&snv, &tx, &db);
         assert_eq!(result.unwrap().func, FuncClass::UnknownExonic);

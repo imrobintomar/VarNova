@@ -107,6 +107,9 @@ impl VarnovaAnnotator {
             info:         None,
             tumor_vaf:    None,
             vcf_original: None,
+            sv_type:      None,
+            sv_end:       None,
+            sv_len:       None,
         };
 
         let anno = annotate_gene_thresh(&variant, &self.index, self.mrna_db.as_ref(), self.splicing_threshold);

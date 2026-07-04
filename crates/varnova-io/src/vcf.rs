@@ -3,7 +3,7 @@ use std::fs::File;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use varnova_core::types::Variant;
+use varnova_core::types::{SvType, Variant};
 
 /// Box<dyn Read> so we can accept both File and Stdin
 type AnyReader = BufReader<Box<dyn Read + Send>>;
@@ -24,6 +24,9 @@ pub struct VcfReader {
     /// these aren't annotated, and a silent skip would let a user believe
     /// every VCF row was processed. Logged via `report_skipped()` at EOF.
     skipped_symbolic: usize,
+    /// When true, symbolic alleles are parsed as SVs (populating sv_type/sv_end/sv_len)
+    /// instead of being silently skipped. Enabled by `enable_sv_parsing()`.
+    include_symbolic: bool,
 }
 
 impl VcfReader {
@@ -78,7 +81,15 @@ impl VcfReader {
             parse_vaf: false,
             pending: Vec::new(),
             skipped_symbolic: 0,
+            include_symbolic: false,
         })
+    }
+
+    /// Enable SV parsing — symbolic ALT alleles (<DEL>, <DUP>, etc.) will be
+    /// parsed into Variant records with sv_type/sv_end/sv_len populated instead
+    /// of being skipped. Call this before the first `next_variant()`.
+    pub fn enable_sv_parsing(&mut self) {
+        self.include_symbolic = true;
     }
 
     /// Enable VAF parsing from FORMAT+sample fields (somatic mode).
@@ -159,9 +170,33 @@ impl VcfReader {
             let mut first: Option<Variant> = None;
             for (alt_idx, alt) in alts.iter().enumerate() {
                 let alt_uc = alt.to_uppercase();
-                // skip symbolic alleles (<DEL>, <DUP>, .) — not annotated
+                // Symbolic alleles (<DEL>, <DUP>, etc.): parse as SV when
+                // enable_sv_parsing() is active; otherwise skip and count.
                 if alt_uc.starts_with('<') {
-                    self.skipped_symbolic += 1;
+                    if self.include_symbolic {
+                        let sv_t = info.as_deref().and_then(SvType::from_info);
+                        let sv_e = info.as_deref().and_then(|i| parse_info_u64(i, "END"));
+                        let sv_l = info.as_deref().and_then(|i| parse_info_i64(i, "SVLEN"));
+                        let sv_alt = alt_uc.trim_matches(|c| c == '<' || c == '>').to_string();
+                        let sv_end_pos = sv_e.unwrap_or(pos as u64)
+                            .min(u32::MAX as u64) as u32;
+                        let v = Variant {
+                            chrom:        chrom.clone(),
+                            start:        pos,
+                            end:          sv_end_pos,
+                            ref_al:       ref_al.clone(),
+                            alt_al:       sv_alt,
+                            info:         info.clone(),
+                            tumor_vaf:    None,
+                            vcf_original: vcf_original.clone(),
+                            sv_type:      sv_t,
+                            sv_end:       sv_e,
+                            sv_len:       sv_l,
+                        };
+                        if first.is_none() { first = Some(v); } else { self.pending.push(v); }
+                    } else {
+                        self.skipped_symbolic += 1;
+                    }
                     continue;
                 }
                 if alt_uc == "." {
@@ -185,6 +220,9 @@ impl VcfReader {
                     info:         info.clone(),
                     tumor_vaf,
                     vcf_original: vcf_original.clone(),
+                    sv_type:      None,
+                    sv_end:       None,
+                    sv_len:       None,
                 };
                 if first.is_none() {
                     first = Some(v);
@@ -261,6 +299,24 @@ fn normalize_vcf_alleles(
     // complex indel (substitution of different lengths)
     let end = trimmed_pos + ref_core.len() as u32 - 1;
     (trimmed_pos, end, ref_core.to_string(), alt_core.to_string())
+}
+
+/// Parse a u64 value from a VCF INFO field: `parse_info_u64("END=12345;…", "END")` → Some(12345)
+fn parse_info_u64(info: &str, key: &str) -> Option<u64> {
+    let prefix = [key, "="].concat();
+    info.split(';')
+        .find(|f| f.starts_with(&prefix))
+        .and_then(|f| f[prefix.len()..].split(',').next())
+        .and_then(|v| v.parse().ok())
+}
+
+/// Parse a signed i64 value from a VCF INFO field (SVLEN can be negative).
+fn parse_info_i64(info: &str, key: &str) -> Option<i64> {
+    let prefix = [key, "="].concat();
+    info.split(';')
+        .find(|f| f.starts_with(&prefix))
+        .and_then(|f| f[prefix.len()..].split(',').next())
+        .and_then(|v| v.parse().ok())
 }
 
 /// Extract tumor VAF from VCF FORMAT and sample fields, for a specific ALT

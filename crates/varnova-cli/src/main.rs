@@ -7,8 +7,13 @@ use rayon::prelude::*;
 
 use varnova_anno::{annotate_filter, annotate_gene, gene::{annotate_gene_thresh, load_mane_select},
                   PhenotypeDb, gene_disease_columns, phenotype::phenotype_score,
-                  classify_acmg, load_pvs1_lof_genes, load_gene_aliases, load_pp2_genes, load_bp1_genes, load_ps1_pm5_db};
-use varnova_io::{build_from_annovar_idx, build_from_txt, load_refgene, DbLookup, MrnaDb, VcfReader};
+                  classify_acmg, load_pvs1_lof_genes, load_gene_aliases, load_pp2_genes, load_bp1_genes, load_ps1_pm5_db,
+                  annotate_sv, sv_tsv_header, sv_to_tsv_line,
+                  annotate_mt, mt_tsv_header, mt_to_tsv_line, MtDbs,
+                  ClingenDb,
+                  ConstraintDb, constraint_tsv_header, constraint_columns};
+use varnova_core::types::VariantClass;
+use varnova_io::{build_from_annovar_idx, build_from_txt, load_refgene, DbLookup, MrnaDb, MtDb, SvDb, VcfReader};
 use varnova_io::db_versions::check_db_versions;
 
 // ── Config file (~/.varnova.toml) ────────────────────────────────────────────
@@ -490,6 +495,92 @@ struct TableArgs {
     /// Variants with popmax AF > threshold get GERMLINE_FILTER=GERMLINE_COMMON.
     #[arg(long = "germline-af-threshold", value_name = "FLOAT", default_value = "0.001")]
     germline_af_threshold: f32,
+
+    /// Write separate output files for SNV, SV, and MT variants instead of a
+    /// single annotated.tsv.  Outputs:
+    ///   <sample>.<assembly>.varnova.snv.tsv
+    ///   <sample>.<assembly>.varnova.sv.tsv
+    ///   <sample>.<assembly>.varnova.mt.tsv
+    /// Requires --out-dir to point to a directory.
+    #[arg(long = "split-output", default_value_t = false)]
+    split_output: bool,
+
+    /// Genome assembly label embedded in split-output filenames (e.g. hg38, hg19, T2T).
+    #[arg(long = "assembly", value_name = "LABEL", default_value = "hg38")]
+    assembly: String,
+
+    /// gnomAD gene constraint TSV (plain text, decompressed).
+    /// Adds gnomAD_pLI, gnomAD_LOEUF, gnomAD_mis_z, gnomAD_syn_z columns.
+    /// Supports both gnomAD v2.1.1 (oe_lof_upper/pLI) and v4.1 (lof.oe_ci.upper/lof.pLI).
+    ///
+    /// Download: https://gnomad.broadinstitute.org/downloads#v4-constraint
+    ///   wget https://storage.googleapis.com/gcp-public-data--gnomad/release/4.1/constraint/gnomad.v4.1.constraint_metrics.tsv
+    #[arg(long = "constraint-db", value_name = "TSV")]
+    constraint_db: Option<PathBuf>,
+
+    /// gnomAD-SV population frequency database (VarNova SV TSV format).
+    /// Fills gnomAD_SV_AF and gnomAD_SV_POPMAX in the .sv.tsv output.
+    /// Requires --split-output. Overlap: 50% reciprocal overlap, same SV type.
+    ///
+    /// Prepare: python3 scripts/prepare_gnomad_sv.py gnomad.v4.1.sv.sites.vcf.bgz
+    #[arg(long = "gnomad-sv-db", value_name = "TSV")]
+    gnomad_sv_db: Option<PathBuf>,
+
+    /// DGV (Database of Genomic Variants) population SV database.
+    /// Fills DGV_ID and DGV_AF in the .sv.tsv output.
+    /// Requires --split-output. Overlap: 50% reciprocal overlap.
+    ///
+    /// Prepare: python3 scripts/prepare_dgv.py GRCh38_hg38_variants_2020-02-25.txt
+    #[arg(long = "dgv-db", value_name = "TSV")]
+    dgv_db: Option<PathBuf>,
+
+    /// ClinGen Dosage Sensitivity gene-level database.
+    /// Fills ClinGen_HI and ClinGen_TS (scores 0-3) in the .sv.tsv output.
+    /// Requires --split-output.
+    ///
+    /// Download: https://ftp.clinicalgenome.org/ClinGen_gene_curation_list_GRCh38.tsv
+    #[arg(long = "clingen-db", value_name = "TSV")]
+    clingen_db: Option<PathBuf>,
+
+    // ── MT databases (used only with --split-output) ──────────────────────────
+
+    /// gnomAD mitochondrial VCF converted to MtDb format.
+    /// Fills gnomAD_MT_AF and gnomAD_MT_MaxHL in the .mt.tsv output.
+    ///
+    /// Prepare: python3 scripts/prepare_gnomad_mt.py gnomad.genomes.v3.1.sites.chrM.vcf.bgz
+    #[arg(long = "gnomad-mt-db", value_name = "TSV")]
+    gnomad_mt_db: Option<PathBuf>,
+
+    /// MITOMAP disease table converted to MtDb format.
+    /// Fills MITOMAP_Class and MITOMAP_Disease in the .mt.tsv output.
+    ///
+    /// Prepare: python3 scripts/prepare_mitomap.py mitomap_disease_mutations.txt
+    #[arg(long = "mitomap-db", value_name = "TSV")]
+    mitomap_db: Option<PathBuf>,
+
+    /// MitoTip v2 tRNA pathogenicity scores (tRNA positions only).
+    /// Fills MitoTip_Score and MitoTip_Pred in the .mt.tsv output.
+    ///
+    /// Download: https://www.mitomap.org/MITOMAP/MitoTipScores
+    /// Prepare: python3 scripts/prepare_mitotip.py mitotip_scores.txt
+    #[arg(long = "mitotip-db", value_name = "TSV")]
+    mitotip_db: Option<PathBuf>,
+
+    /// PON-mt-tRNA pathogenicity scores (tRNA positions only).
+    /// Fills PON_mtRNA_Score and PON_mtRNA_Pred in the .mt.tsv output.
+    ///
+    /// Download: http://structure.bmc.lu.se/PON-mt-tRNA/download.shtml
+    /// Prepare: python3 scripts/prepare_pon_mtrna.py pon_mtrna_all_mutations.txt
+    #[arg(long = "pon-mtrna-db", value_name = "TSV")]
+    pon_mtrna_db: Option<PathBuf>,
+
+    /// MITOMAP Marker Finder population frequency database.
+    /// Fills MITOMAP_Freq_AF, MITOMAP_Freq_AF_L, MITOMAP_Freq_AF_M, MITOMAP_Freq_AF_N.
+    /// Frequencies are stratified by haplogroup lineage (L=African, M=Asian, N=Eurasian).
+    ///
+    /// Prepare: python3 scripts/prepare_mitomap_freq.py humandb/marker_finder.xlsx
+    #[arg(long = "mitomap-freq-db", value_name = "TSV")]
+    mitomap_freq_db: Option<PathBuf>,
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────────
@@ -762,6 +853,66 @@ fn run_table(args: TableArgs) -> Result<()> {
         check_db_versions(db_dir);
     }
 
+    // ── LOAD gnomAD CONSTRAINT DB (optional gene-level pLI/LOEUF) ───────────
+    let constraint_db: Option<ConstraintDb> = match &args.constraint_db {
+        Some(path) => {
+            log::info!("loading constraint DB: {}", path.display());
+            match ConstraintDb::load(path) {
+                Ok(db) => {
+                    log::info!("constraint DB ready: {} genes (pLI / LOEUF / mis_z / syn_z)", db.len());
+                    Some(db)
+                }
+                Err(e) => { log::warn!("constraint DB skipped: {e}"); None }
+            }
+        }
+        None => None,
+    };
+
+    // ── LOAD SV POPULATION DBs (optional, used only in --split-output mode) ──
+    fn load_sv_db(path: &std::path::Path, name: &str) -> Option<SvDb> {
+        match SvDb::load(path, name) {
+            Ok(db) => {
+                log::info!("SV DB '{}': {} records", name, db.len());
+                Some(db)
+            }
+            Err(e) => { log::warn!("SV DB '{}' skipped: {e}", name); None }
+        }
+    }
+
+    let gnomad_sv_db: Option<SvDb> = args.gnomad_sv_db.as_deref()
+        .and_then(|p| { log::info!("loading gnomAD-SV DB: {}", p.display()); load_sv_db(p, "gnomad_sv") });
+    let dgv_db: Option<SvDb> = args.dgv_db.as_deref()
+        .and_then(|p| { log::info!("loading DGV: {}", p.display()); load_sv_db(p, "dgv") });
+    let clingen_db: Option<ClingenDb> = match &args.clingen_db {
+        Some(path) => {
+            log::info!("loading ClinGen dosage DB: {}", path.display());
+            match ClingenDb::load(path) {
+                Ok(db) => { log::info!("ClinGen DB: {} genes (HI / TS scores)", db.len()); Some(db) }
+                Err(e) => { log::warn!("ClinGen DB skipped: {e}"); None }
+            }
+        }
+        None => None,
+    };
+
+    // ── LOAD MT DATABASES (optional, used only in --split-output mode) ────────
+    fn load_mt_db(path: &std::path::Path, name: &str) -> Option<MtDb> {
+        match MtDb::load(path, name) {
+            Ok(db) => { log::info!("MT DB '{}': {} variants", name, db.len()); Some(db) }
+            Err(e) => { log::warn!("MT DB '{}' skipped: {e}", name); None }
+        }
+    }
+
+    let gnomad_mt_db: Option<MtDb> = args.gnomad_mt_db.as_deref()
+        .and_then(|p| { log::info!("loading gnomAD-MT: {}", p.display()); load_mt_db(p, "gnomad_mt") });
+    let mitomap_db: Option<MtDb> = args.mitomap_db.as_deref()
+        .and_then(|p| { log::info!("loading MITOMAP: {}", p.display()); load_mt_db(p, "mitomap") });
+    let mitomap_freq_db: Option<MtDb> = args.mitomap_freq_db.as_deref()
+        .and_then(|p| { log::info!("loading MITOMAP-Freq: {}", p.display()); load_mt_db(p, "mitomap_freq") });
+    let mitotip_db: Option<MtDb> = args.mitotip_db.as_deref()
+        .and_then(|p| { log::info!("loading MitoTip: {}", p.display()); load_mt_db(p, "mitotip") });
+    let pon_mtrna_db: Option<MtDb> = args.pon_mtrna_db.as_deref()
+        .and_then(|p| { log::info!("loading PON-mt-tRNA: {}", p.display()); load_mt_db(p, "pon_mtrna") });
+
     // ── LOAD PS1/PM5 codon-position-keyed reference (gated on `index`) ──────
     // Needs the just-built GenomeIndex to resolve each reference row's
     // genomic position to its gene — done once here, not per-variant.
@@ -918,6 +1069,30 @@ fn run_table(args: TableArgs) -> Result<()> {
         ]
     });
 
+    // SpliceAI — col 0 = max_delta (max of DS_AG/AL/DG/DL).
+    // Auto-detected by "spliceai" in the db filename.
+    let spliceai_col_offset: Option<usize> = filter_paths.iter().position(|p| {
+        p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase().contains("spliceai")
+    }).map(|gi| col_specs[..gi].iter().map(|s| s.len()).sum::<usize>());
+
+    // EVE — col 0 = missense pathogenicity score (0–1).
+    // Auto-detected by "eve" preceded or followed by "_" or start-of-name.
+    let eve_col_offset: Option<usize> = filter_paths.iter().position(|p| {
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
+        name.contains("_eve") || name.starts_with("eve_") || name == "eve.txt"
+            || name.contains("hg38_eve") || name.contains("hg19_eve")
+    }).map(|gi| col_specs[..gi].iter().map(|s| s.len()).sum::<usize>());
+
+    // COSMIC — col 0 = variant occurrence count (for VICC tier upgrade).
+    let cosmic_col_offset: Option<usize> = filter_paths.iter().position(|p| {
+        p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase().contains("cosmic")
+    }).map(|gi| col_specs[..gi].iter().map(|s| s.len()).sum::<usize>());
+
+    // CIViC — col 0 = evidence level as integer (1=A, 2=B, …, 5=E).
+    let civic_col_offset: Option<usize> = filter_paths.iter().position(|p| {
+        p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase().contains("civic")
+    }).map(|gi| col_specs[..gi].iter().map(|s| s.len()).sum::<usize>());
+
     if somatic_mode {
         log::info!(
             "mode: SOMATIC | germline-AF-threshold: {} | tumor sample: {}",
@@ -934,6 +1109,9 @@ fn run_table(args: TableArgs) -> Result<()> {
 
     // ── build base header ─────────────────────────────────────────────────────
     let db_headers = all_col_labels.join("\t");
+    let constraint_header = if constraint_db.is_some() {
+        format!("\t{}", constraint_tsv_header())
+    } else { String::new() };
     let pheno_header = if phenotype_db.is_some() {
         if has_phenotype {
             "\tGenCC_Classification\tClinGen_Validity\tOMIM_Inheritance\tOMIM_Gene_MIM\tHPO_Disease_Count\tDisease_Names\tPanelApp_Panels\tPHENO_SCORE"
@@ -953,7 +1131,7 @@ fn run_table(args: TableArgs) -> Result<()> {
     } else { "" };
 
     let base_header = format!(
-        "Chr\tStart\tEnd\tRef\tAlt\tFunc.refGene\tGene.refGene\tGeneDetail.refGene\tExonicFunc.refGene\tAAChange.refGene\t{db_headers}{pheno_header}{somatic_header}{acmg_header}"
+        "Chr\tStart\tEnd\tRef\tAlt\tFunc.refGene\tGene.refGene\tGeneDetail.refGene\tExonicFunc.refGene\tAAChange.refGene\t{db_headers}{constraint_header}{pheno_header}{somatic_header}{acmg_header}"
     );
     // passthrough header resolved per-VCF file (sample names differ); built in loop below
     let passthrough = args.passthrough;
@@ -983,28 +1161,12 @@ fn run_table(args: TableArgs) -> Result<()> {
 
         log::info!("[{}/{}] annotating: {}", idx + 1, n_samples, sample);
 
-        // resolve output writer
-        let mut writer: Box<dyn Write> = match &args.out_dir {
-            Some(path) => {
-                let out_path = if out_is_file {
-                    path.clone()
-                } else {
-                    path.join(format!("{sample}.annotated.tsv"))
-                };
-                Box::new(BufWriter::new(
-                    std::fs::File::create(&out_path)
-                        .with_context(|| format!("cannot create: {}", out_path.display()))?,
-                ))
-            }
-            None => {
-                // single sample → stdout
-                Box::new(BufWriter::new(io::stdout().lock()))
-            }
-        };
-
         let mut vcf = VcfReader::open(vcf_path)?;
         if somatic_mode {
             vcf.enable_vaf_parsing(tumor_sample_arg.as_deref());
+        }
+        if args.split_output {
+            vcf.enable_sv_parsing();
         }
 
         // build full header — base + optional passthrough columns (named from VCF #CHROM line)
@@ -1013,9 +1175,61 @@ fn run_table(args: TableArgs) -> Result<()> {
         } else {
             base_header.clone()
         };
-        writeln!(writer, "{full_header}")?;
+
+        // ── Open writers ──────────────────────────────────────────────────────
+        // split-output: three separate TSVs (snv / sv / mt)
+        // legacy mode:  single annotated.tsv (unchanged behaviour)
+        let (mut snv_writer, mut sv_writer, mut mt_writer): (
+            Box<dyn Write>,
+            Box<dyn Write>,
+            Box<dyn Write>,
+        ) = if args.split_output {
+            let dir = args.out_dir.as_ref()
+                .context("--out-dir is required when --split-output is active")?;
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("cannot create output dir: {}", dir.display()))?;
+            let asm = &args.assembly;
+            let snv_path = dir.join(format!("{sample}.{asm}.varnova.snv.tsv"));
+            let sv_path  = dir.join(format!("{sample}.{asm}.varnova.sv.tsv"));
+            let mt_path  = dir.join(format!("{sample}.{asm}.varnova.mt.tsv"));
+            log::info!("  split-output → {}", snv_path.display());
+            (
+                Box::new(BufWriter::new(std::fs::File::create(&snv_path)
+                    .with_context(|| format!("cannot create: {}", snv_path.display()))?)),
+                Box::new(BufWriter::new(std::fs::File::create(&sv_path)
+                    .with_context(|| format!("cannot create: {}", sv_path.display()))?)),
+                Box::new(BufWriter::new(std::fs::File::create(&mt_path)
+                    .with_context(|| format!("cannot create: {}", mt_path.display()))?)),
+            )
+        } else {
+            // Legacy single-writer mode — sv/mt writers are /dev/null sinks
+            let legacy: Box<dyn Write> = match &args.out_dir {
+                Some(path) => {
+                    let out_path = if out_is_file {
+                        path.clone()
+                    } else {
+                        path.join(format!("{sample}.annotated.tsv"))
+                    };
+                    Box::new(BufWriter::new(
+                        std::fs::File::create(&out_path)
+                            .with_context(|| format!("cannot create: {}", out_path.display()))?,
+                    ))
+                }
+                None => Box::new(BufWriter::new(io::stdout().lock())),
+            };
+            (legacy, Box::new(io::sink()), Box::new(io::sink()))
+        };
+
+        // Write headers
+        writeln!(snv_writer, "{full_header}")?;
+        if args.split_output {
+            writeln!(sv_writer,  "{}", sv_tsv_header())?;
+            writeln!(mt_writer,  "{}", mt_tsv_header(&full_header))?;
+        }
 
         let mut count = 0usize;
+        let mut sv_count  = 0usize;
+        let mut mt_count  = 0usize;
         // Batch the VCF read and parallelize ACROSS VARIANTS instead of across
         // the (small, fixed) filter-DB list. The old per-variant par_iter()
         // over `dbs` only ever fanned out to num_filter_dbs threads (3 in a
@@ -1043,42 +1257,98 @@ fn run_table(args: TableArgs) -> Result<()> {
             }
             let batch_len = batch.len();
 
-            let lines: Vec<String> = batch.par_iter().map(|variant| {
-                annotate_one_variant(
-                    variant, &index, mrna_db.as_ref(), args.splicing_threshold,
-                    &dbs, &col_specs, phenotype_db.as_ref(), has_phenotype, &patient_terms,
-                    passthrough, somatic_mode, gnomad_col_offset, germline_af_threshold,
-                    clinvar_col_offset, &dbnsfp_offsets,
-                )
+            // Dispatch: each variant goes to SNV, SV, or MT engine based on class.
+            // In legacy mode all variants are SNV-path (SVs still skipped by vcf.rs).
+            let results: Vec<(VariantClass, String)> = batch.par_iter().map(|variant| {
+                match variant.variant_class() {
+                    VariantClass::Sv => {
+                        let anno = annotate_sv(
+                            variant, &index,
+                            gnomad_sv_db.as_ref(),
+                            dgv_db.as_ref(),
+                            clingen_db.as_ref(),
+                        );
+                        (VariantClass::Sv, sv_to_tsv_line(variant, &anno))
+                    }
+                    VariantClass::Mitochondrial => {
+                        // annotate_one_variant runs the full SNV pipeline (gene + DBs + ACMG).
+                        // We re-run annotate_gene_thresh separately to get the Annotation struct
+                        // for annotate_mt. This is a minor duplication acceptable for Phase 1;
+                        // Phase 6 refactor will unify them by returning (Annotation, String).
+                        let snv_line = annotate_one_variant(
+                            variant, &index, mrna_db.as_ref(), args.splicing_threshold,
+                            &dbs, &col_specs, constraint_db.as_ref(),
+                            phenotype_db.as_ref(), has_phenotype, &patient_terms,
+                            passthrough, somatic_mode, gnomad_col_offset, germline_af_threshold,
+                            clinvar_col_offset, &dbnsfp_offsets,
+                            spliceai_col_offset, eve_col_offset,
+                            cosmic_col_offset, civic_col_offset,
+                        );
+                        let gene_anno = annotate_gene_thresh(
+                            variant, &index, mrna_db.as_ref(), args.splicing_threshold,
+                        );
+                        let mt_dbs = MtDbs {
+                            gnomad_mt:    gnomad_mt_db.as_ref(),
+                            mitomap:      mitomap_db.as_ref(),
+                            mitomap_freq: mitomap_freq_db.as_ref(),
+                            mitotip:      mitotip_db.as_ref(),
+                            pon_mtrna:    pon_mtrna_db.as_ref(),
+                        };
+                        let mt_anno = annotate_mt(variant, gene_anno, &mt_dbs);
+                        let mt_line = mt_to_tsv_line(&snv_line, &mt_anno);
+                        (VariantClass::Mitochondrial, mt_line)
+                    }
+                    VariantClass::Snv => {
+                        (VariantClass::Snv, annotate_one_variant(
+                            variant, &index, mrna_db.as_ref(), args.splicing_threshold,
+                            &dbs, &col_specs, constraint_db.as_ref(),
+                            phenotype_db.as_ref(), has_phenotype, &patient_terms,
+                            passthrough, somatic_mode, gnomad_col_offset, germline_af_threshold,
+                            clinvar_col_offset, &dbnsfp_offsets,
+                            spliceai_col_offset, eve_col_offset,
+                            cosmic_col_offset, civic_col_offset,
+                        ))
+                    }
+                }
             }).collect();
 
-            for line in &lines {
-                writeln!(writer, "{line}")?;
+            for (class, line) in &results {
+                match class {
+                    VariantClass::Snv           => { writeln!(snv_writer, "{line}")?; count    += 1; }
+                    VariantClass::Sv            => { writeln!(sv_writer,  "{line}")?; sv_count += 1; }
+                    VariantClass::Mitochondrial => { writeln!(mt_writer,  "{line}")?; mt_count += 1; }
+                }
             }
 
-            count += batch_len;
-            log::info!("  [{}/{}] {} variants processed...", idx + 1, n_samples, count);
+            let total = count + sv_count + mt_count;
+            log::info!("  [{}/{}] {} variants processed (snv={} sv={} mt={})...",
+                       idx + 1, n_samples, total, count, sv_count, mt_count);
 
             if batch_len < BATCH_SIZE {
                 break; // EOF reached mid-batch
             }
         }
-        let out_label = match &args.out_dir {
-            Some(p) if out_is_file => p.display().to_string(),
-            Some(p) => p.join(format!("{sample}.annotated.tsv")).display().to_string(),
-            None => "stdout".to_string(),
-        };
-        log::info!("[{}/{}] done: {} variants → {}", idx + 1, n_samples, count, out_label);
+
+        if args.split_output {
+            log::info!("[{}/{}] done: snv={} sv={} mt={}", idx + 1, n_samples, count, sv_count, mt_count);
+        } else {
+            let out_label = match &args.out_dir {
+                Some(p) if out_is_file => p.display().to_string(),
+                Some(p) => p.join(format!("{sample}.annotated.tsv")).display().to_string(),
+                None => "stdout".to_string(),
+            };
+            log::info!("[{}/{}] done: {} variants → {}", idx + 1, n_samples, count, out_label);
+        }
     }
 
     log::info!("all {} samples complete", n_samples);
     Ok(())
 }
 
-/// Annotate a single variant end-to-end (gene + filter-DBs + phenotype +
-/// somatic/ACMG columns) and return the formatted output line, with no
-/// trailing newline. Pulled out of `run_table`'s loop so it can run as one
-/// rayon task per variant — see the batching loop above for why.
+/// Annotate a single variant end-to-end (gene + filter-DBs + constraint +
+/// phenotype + somatic/ACMG columns) and return the formatted output line,
+/// with no trailing newline. Pulled out of `run_table`'s loop so it can run
+/// as one rayon task per variant — see the batching loop above for why.
 #[allow(clippy::too_many_arguments)]
 fn annotate_one_variant(
     variant: &varnova_core::types::Variant,
@@ -1087,6 +1357,7 @@ fn annotate_one_variant(
     splicing_threshold: u32,
     dbs: &[DbLookup],
     col_specs: &[Vec<(String, usize)>],
+    constraint_db: Option<&ConstraintDb>,
     phenotype_db: Option<&PhenotypeDb>,
     has_phenotype: bool,
     patient_terms: &[String],
@@ -1096,6 +1367,10 @@ fn annotate_one_variant(
     germline_af_threshold: f32,
     clinvar_col_offset: Option<usize>,
     dbnsfp_offsets: &Option<[Option<usize>; 5]>,
+    spliceai_col_offset: Option<usize>,
+    eve_col_offset: Option<usize>,
+    cosmic_col_offset: Option<usize>,
+    civic_col_offset: Option<usize>,
 ) -> String {
     let anno = annotate_gene_thresh(variant, index, mrna_db, splicing_threshold);
 
@@ -1113,6 +1388,13 @@ fn annotate_one_variant(
         variant.vcf_original.as_deref().unwrap_or(".")
     } else {
         ""
+    };
+
+    // gene constraint columns (pLI / LOEUF / mis_z / syn_z) — gene-level lookup
+    let constraint_cols = if constraint_db.is_some() {
+        format!("\t{}", constraint_columns(constraint_db, &anno.gene))
+    } else {
+        String::new()
     };
 
     // phenotype columns — appended automatically when DB is loaded
@@ -1148,14 +1430,32 @@ fn annotate_one_variant(
             })
             .unwrap_or(".");            // no gnomAD DB loaded or variant absent
 
-        // VICC_TIER: simplified somatic significance tier (AMP/ASCO/CAP 2017)
-        // Tier IV: germline contamination or likely artifact (low VAF)
-        // Tier III: coding somatic variant, no curated evidence
-        // Tier II/I: requires CIViC/COSMIC lookup — extended stack only
+        // VICC_TIER: AMP/ASCO/CAP 2017 somatic significance tier
+        // Tier IV: germline contamination or artifact
+        // Tier III: coding somatic, no curated evidence
+        // Tier II: coding somatic with curated evidence (CIViC evidence A/B, or
+        //          COSMIC ≥5 occurrences)
+        // Tier I: coding somatic with strong concordant curated evidence (both
+        //         CIViC level A/B AND COSMIC ≥10 occurrences)
+
+        // CIViC: col 0 = numeric evidence level (1=A strongest, 5=E weakest)
+        let civic_level: Option<u32> = civic_col_offset
+            .and_then(|off| db_values.get(off))
+            .and_then(|v| v.parse().ok());
+        // COSMIC: col 0 = occurrence count
+        let cosmic_count: Option<u32> = cosmic_col_offset
+            .and_then(|off| db_values.get(off))
+            .and_then(|v| v.parse().ok());
+
+        let has_civic_ab  = civic_level.map_or(false, |l| l <= 2);   // level A=1 or B=2
+        let has_civic_any = civic_level.map_or(false, |l| l >= 1);
+        let has_cosmic_strong = cosmic_count.map_or(false, |c| c >= 10);
+        let has_cosmic_any    = cosmic_count.map_or(false, |c| c >= 5);
+
         let vicc_tier = if germline_filter == "GERMLINE_COMMON" {
             "TIER_IV"
         } else if variant.tumor_vaf.map_or(false, |v| v < 0.02) {
-            "TIER_IV"   // VAF < 2% — likely sequencing artifact
+            "TIER_IV"
         } else {
             match anno.func {
                 varnova_core::types::FuncClass::FrameshiftInsertion
@@ -1167,8 +1467,16 @@ fn annotate_one_variant(
                 | varnova_core::types::FuncClass::NonframeshiftInsertion
                 | varnova_core::types::FuncClass::NonframeshiftDeletion
                 | varnova_core::types::FuncClass::NonframeshiftBlockSubstitution
-                | varnova_core::types::FuncClass::SplicingVariant => "TIER_III",
-                _ => "TIER_IV",   // synonymous, intronic, intergenic — likely passenger
+                | varnova_core::types::FuncClass::SplicingVariant => {
+                    if has_civic_ab && has_cosmic_strong {
+                        "TIER_I"
+                    } else if has_civic_any || has_cosmic_any {
+                        "TIER_II"
+                    } else {
+                        "TIER_III"
+                    }
+                }
+                _ => "TIER_IV",
             }
         };
 
@@ -1196,8 +1504,15 @@ fn annotate_one_variant(
             None => (None, None, None, None, None),
         };
 
+        let spliceai = spliceai_col_offset
+            .and_then(|off| db_values.get(off))
+            .and_then(|v| parse_first_score(v));
+        let eve = eve_col_offset
+            .and_then(|off| db_values.get(off))
+            .and_then(|v| parse_first_score(v));
+
         let result = classify_acmg(&anno, gnomad_af, gnomad_loaded, clinvar_sig,
-            sift, polyphen, cadd, revel, alpha);
+            sift, polyphen, cadd, revel, alpha, spliceai, eve);
         let evidence = if result.criteria.is_empty() {
             ".".to_string()
         } else {
@@ -1210,22 +1525,22 @@ fn annotate_one_variant(
 
     if passthrough && !passthrough_str.is_empty() {
         format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}{}{}{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}{}{}{}{}\t{}",
             anno.variant.chrom, anno.variant.start, anno.variant.end,
             anno.variant.ref_al, anno.variant.alt_al,
             anno.func_str, anno.gene, anno.gene_detail,
             anno.exonic_func, anno.aa_change_full,
-            db_values.join("\t"), pheno_cols, somatic_cols, acmg_cols,
+            db_values.join("\t"), constraint_cols, pheno_cols, somatic_cols, acmg_cols,
             passthrough_str,
         )
     } else {
         format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}{}{}{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}{}{}{}{}",
             anno.variant.chrom, anno.variant.start, anno.variant.end,
             anno.variant.ref_al, anno.variant.alt_al,
             anno.func_str, anno.gene, anno.gene_detail,
             anno.exonic_func, anno.aa_change_full,
-            db_values.join("\t"), pheno_cols, somatic_cols, acmg_cols,
+            db_values.join("\t"), constraint_cols, pheno_cols, somatic_cols, acmg_cols,
         )
     }
 }

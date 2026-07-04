@@ -404,9 +404,11 @@ const BP4_REVEL_MODERATE:    f64 = 0.015;  // ≤ this → Moderate benign      
 /// - `clinvar_sig` : ClinVar significance string (None if not annotated)
 /// - `sift_score`  : SIFT score from dbNSFP (None if unavailable)
 /// - `polyphen_score` : PolyPhen2 HDIV score
-/// - `cadd_phred`  : CADD phred score
-/// - `revel_score` : REVEL score
-/// - `alpha_score` : AlphaMissense score
+/// - `cadd_phred`    : CADD phred score
+/// - `revel_score`   : REVEL score
+/// - `alpha_score`   : AlphaMissense score
+/// - `spliceai_max`  : SpliceAI max delta score (max of DS_AG/DS_AL/DS_DG/DS_DL)
+/// - `eve_score`     : EVE missense pathogenicity score (0–1)
 pub fn classify_acmg(
     anno:           &Annotation,
     gnomad_af:      Option<f64>,
@@ -417,6 +419,8 @@ pub fn classify_acmg(
     cadd_phred:     Option<f64>,
     revel_score:    Option<f64>,
     alpha_score:    Option<f64>,
+    spliceai_max:   Option<f64>,
+    eve_score:      Option<f64>,
 ) -> AcmgResult {
     let mut criteria: Vec<&'static str> = Vec::new();
     let mut points = 0i32;
@@ -506,14 +510,25 @@ pub fn classify_acmg(
     }
 
     // PP3: computational evidence of pathogenic effect.
-    // Primary: REVEL with calibrated multi-strength thresholds (Pejaver et al. 2022,
-    // Am J Hum Genet 109:2163–2177). ClinGen SVI recommends ONE calibrated tool
-    // rather than vote-counting across correlated predictors; REVEL has the
-    // broadest multi-strength validation across all missense consequences.
-    // REVEL is missense-specific — for non-missense variants revel_score is None
-    // and the fallback path fires instead. Fallback majority-vote
-    // (SIFT/PolyPhen/CADD/AlphaMissense ≥3/4) ensures PP3 can still apply to
-    // splice or stop-gain variants where CADD and SIFT have coverage.
+    //
+    // SpliceAI path (gated on REVEL absence = non-missense context):
+    // Calibrated thresholds per ClinGen SVI splice working group:
+    //   ≥ 0.5 → Moderate pathogenic (PP3_M); ≥ 0.2 → Supporting (PP3).
+    // SpliceAI scores all variant types but has highest calibration for
+    // non-missense; REVEL takes precedence for missense variants.
+    if revel_score.is_none() {
+        if let Some(s) = spliceai_max {
+            if s >= 0.5 {
+                points += MODERATE; criteria.push("PP3_Splice_M");
+            } else if s >= 0.2 {
+                points += SUPPORTING; criteria.push("PP3_Splice");
+            }
+        }
+    }
+
+    // REVEL primary path (missense) → calibrated multi-strength thresholds
+    // (Pejaver et al. 2022, Am J Hum Genet 109:2163–2177).
+    // Fallback vote fires when REVEL is absent AND SpliceAI gave no evidence.
     if let Some(r) = revel_score {
         if r >= PP3_REVEL_VERY_STRONG {
             points += VERY_STRONG; criteria.push("PP3_VS");
@@ -524,13 +539,16 @@ pub fn classify_acmg(
         } else if r >= PP3_REVEL_SUPPORTING {
             points += SUPPORTING; criteria.push("PP3");
         }
-    } else {
-        // REVEL absent — fallback majority-vote across remaining predictors.
+    } else if spliceai_max.map_or(true, |s| s < 0.2) {
+        // Neither REVEL (missense) nor SpliceAI provided strong evidence —
+        // fall back to majority-vote across correlated predictors.
+        // ≥3 votes required; 5 possible voters (SIFT/PolyPhen/CADD/AlphaMissense/EVE).
         let mut votes = 0u32;
         if let Some(s) = sift_score     { if s < 0.05  { votes += 1; } }
         if let Some(p) = polyphen_score { if p > 0.85  { votes += 1; } }
         if let Some(c) = cadd_phred     { if c > 20.0  { votes += 1; } }
         if let Some(a) = alpha_score    { if a > 0.564 { votes += 1; } }
+        if let Some(e) = eve_score      { if e > 0.5   { votes += 1; } }
         if votes >= 3 { points += SUPPORTING; criteria.push("PP3"); }
     }
 
@@ -565,19 +583,30 @@ pub fn classify_acmg(
 
     // BP4: computational evidence of benign effect.
     // Same REVEL-calibrated framework as PP3 (Pejaver et al. 2022).
-    // Falls back to majority-vote when REVEL is absent.
+    // SpliceAI < 0.1 → no predicted splice impact (Supporting benign) for
+    // non-missense variants only; mirrors the PP3_Splice logic above.
+    if revel_score.is_none() {
+        if let Some(s) = spliceai_max {
+            if s < 0.1 {
+                points += SUPPORTING_BENIGN; criteria.push("BP4_Splice");
+            }
+        }
+    }
+
     if let Some(r) = revel_score {
         if r <= BP4_REVEL_MODERATE {
             points += MODERATE_BENIGN; criteria.push("BP4_M");
         } else if r <= BP4_REVEL_SUPPORTING {
             points += SUPPORTING_BENIGN; criteria.push("BP4");
         }
-    } else {
+    } else if spliceai_max.map_or(true, |s| s >= 0.1) {
+        // No REVEL and SpliceAI didn't already give BP4_Splice — fall back to vote.
         let mut votes = 0u32;
         if let Some(s) = sift_score     { if s > 0.5  { votes += 1; } }
         if let Some(p) = polyphen_score { if p < 0.15 { votes += 1; } }
         if let Some(c) = cadd_phred     { if c < 10.0 { votes += 1; } }
         if let Some(a) = alpha_score    { if a < 0.34 { votes += 1; } }
+        if let Some(e) = eve_score      { if e < 0.5  { votes += 1; } }
         if votes >= 3 { points += SUPPORTING_BENIGN; criteria.push("BP4"); }
     }
 
@@ -672,6 +701,7 @@ mod tests {
                 chrom: "1".into(), start: 100, end: 100,
                 ref_al: "A".into(), alt_al: "T".into(),
                 info: None, tumor_vaf: None, vcf_original: None,
+                sv_type: None, sv_end: None, sv_len: None,
             },
             func: func.clone(),
             func_str: func.as_func_str().to_string(),
@@ -733,21 +763,21 @@ mod tests {
     #[test]
     fn test_pm2_skipped_when_no_gnomad_db_loaded() {
         let anno = dummy_anno(FuncClass::Intronic);
-        let result = classify_acmg(&anno, None, false, None, None, None, None, None, None);
+        let result = classify_acmg(&anno, None, false, None, None, None, None, None, None, None, None);
         assert!(!result.criteria.contains(&"PM2"));
     }
 
     #[test]
     fn test_pm2_fires_when_gnomad_loaded_and_absent() {
         let anno = dummy_anno(FuncClass::Intronic);
-        let result = classify_acmg(&anno, None, true, None, None, None, None, None, None);
+        let result = classify_acmg(&anno, None, true, None, None, None, None, None, None, None, None);
         assert!(result.criteria.contains(&"PM2"));
     }
 
     #[test]
     fn test_pm2_fires_when_gnomad_rare() {
         let anno = dummy_anno(FuncClass::Intronic);
-        let result = classify_acmg(&anno, Some(0.00001), true, None, None, None, None, None, None);
+        let result = classify_acmg(&anno, Some(0.00001), true, None, None, None, None, None, None, None, None);
         assert!(result.criteria.contains(&"PM2"));
     }
 
@@ -766,7 +796,7 @@ mod tests {
         ensure_test_lof_genes_loaded();
         for func in [FuncClass::FrameshiftInsertion, FuncClass::FrameshiftDeletion, FuncClass::StopGain] {
             let anno = dummy_anno_with_gene(func.clone(), "LOFGENE");
-            let result = classify_acmg(&anno, None, false, None, None, None, None, None, None);
+            let result = classify_acmg(&anno, None, false, None, None, None, None, None, None, None, None);
             assert!(result.criteria.contains(&"PVS1"), "{func:?} in a confirmed-LOF gene should fire PVS1");
         }
     }
@@ -785,7 +815,7 @@ mod tests {
         ensure_test_lof_genes_loaded();
         for func in [FuncClass::FrameshiftInsertion, FuncClass::FrameshiftDeletion, FuncClass::StopGain] {
             let anno = dummy_anno_with_gene(func.clone(), "NOT_A_LOF_GENE");
-            let result = classify_acmg(&anno, None, false, None, None, None, None, None, None);
+            let result = classify_acmg(&anno, None, false, None, None, None, None, None, None, None, None);
             assert!(!result.criteria.contains(&"PVS1"),
                 "{func:?} in a gene with NO confirmed LOF mechanism must NOT fire PVS1");
         }
@@ -800,7 +830,7 @@ mod tests {
         // not in the LOF set directly, but its alias "OLDNAME" is.
         ensure_test_gene_alias_loaded();
         let anno = dummy_anno_with_gene(FuncClass::StopGain, "RENAMEDGENE");
-        let result = classify_acmg(&anno, None, false, None, None, None, None, None, None);
+        let result = classify_acmg(&anno, None, false, None, None, None, None, None, None, None, None);
         assert!(result.criteria.contains(&"PVS1"),
             "a renamed LOF gene should still fire PVS1 via its known previous symbol");
     }
@@ -815,7 +845,7 @@ mod tests {
         for func in [FuncClass::NonsynonymousSNV, FuncClass::SynonymousSNV,
                      FuncClass::NonframeshiftInsertion, FuncClass::StopLoss] {
             let anno = dummy_anno_with_gene(func.clone(), "LOFGENE");
-            let result = classify_acmg(&anno, None, false, None, None, None, None, None, None);
+            let result = classify_acmg(&anno, None, false, None, None, None, None, None, None, None, None);
             assert!(!result.criteria.contains(&"PVS1"), "{func:?} must NOT fire PVS1");
         }
     }
@@ -824,7 +854,7 @@ mod tests {
     fn test_pm2_boundary_exact_threshold_does_not_fire() {
         // Code uses strict '<' — af exactly at 0.0001 must NOT fire.
         let anno = dummy_anno(FuncClass::Intronic);
-        let result = classify_acmg(&anno, Some(0.0001), true, None, None, None, None, None, None);
+        let result = classify_acmg(&anno, Some(0.0001), true, None, None, None, None, None, None, None, None);
         assert!(!result.criteria.contains(&"PM2"));
     }
 
@@ -833,7 +863,7 @@ mod tests {
         for func in [FuncClass::NonframeshiftInsertion, FuncClass::NonframeshiftDeletion,
                      FuncClass::NonframeshiftBlockSubstitution, FuncClass::StopLoss] {
             let anno = dummy_anno(func.clone());
-            let result = classify_acmg(&anno, None, false, None, None, None, None, None, None);
+            let result = classify_acmg(&anno, None, false, None, None, None, None, None, None, None, None);
             assert!(result.criteria.contains(&"PM4"), "{func:?} should fire PM4");
         }
     }
@@ -842,7 +872,7 @@ mod tests {
     fn test_pm4_never_fires_on_frameshift_or_substitution_types() {
         for func in [FuncClass::FrameshiftInsertion, FuncClass::NonsynonymousSNV, FuncClass::SynonymousSNV] {
             let anno = dummy_anno(func.clone());
-            let result = classify_acmg(&anno, None, false, None, None, None, None, None, None);
+            let result = classify_acmg(&anno, None, false, None, None, None, None, None, None, None, None);
             assert!(!result.criteria.contains(&"PM4"), "{func:?} must NOT fire PM4");
         }
     }
@@ -851,10 +881,10 @@ mod tests {
     fn test_pp3_requires_at_least_three_of_five_damaging_predictors() {
         let anno = dummy_anno(FuncClass::NonsynonymousSNV);
         // exactly 2 damaging-direction signals (SIFT, PolyPhen) -> must NOT fire
-        let result = classify_acmg(&anno, None, false, None, Some(0.01), Some(0.95), None, None, None);
+        let result = classify_acmg(&anno, None, false, None, Some(0.01), Some(0.95), None, None, None, None, None);
         assert!(!result.criteria.contains(&"PP3"), "2 of 5 damaging signals must not be enough for PP3");
         // exactly 3 (+ CADD) -> must fire
-        let result = classify_acmg(&anno, None, false, None, Some(0.01), Some(0.95), Some(25.0), None, None);
+        let result = classify_acmg(&anno, None, false, None, Some(0.01), Some(0.95), Some(25.0), None, None, None, None);
         assert!(result.criteria.contains(&"PP3"));
     }
 
@@ -862,17 +892,17 @@ mod tests {
     fn test_pp2_fires_only_for_missense_in_a_pp2_listed_gene() {
         ensure_test_pp2_bp1_loaded();
         let anno = dummy_anno_with_gene(FuncClass::NonsynonymousSNV, "PP2GENE");
-        let result = classify_acmg(&anno, None, false, None, None, None, None, None, None);
+        let result = classify_acmg(&anno, None, false, None, None, None, None, None, None, None, None);
         assert!(result.criteria.contains(&"PP2"));
 
         // not a PP2 gene -> no fire
         let anno2 = dummy_anno_with_gene(FuncClass::NonsynonymousSNV, "NOTLISTED");
-        let result2 = classify_acmg(&anno2, None, false, None, None, None, None, None, None);
+        let result2 = classify_acmg(&anno2, None, false, None, None, None, None, None, None, None, None);
         assert!(!result2.criteria.contains(&"PP2"));
 
         // PP2 gene but not missense -> no fire (PP2 is missense-specific)
         let anno3 = dummy_anno_with_gene(FuncClass::SynonymousSNV, "PP2GENE");
-        let result3 = classify_acmg(&anno3, None, false, None, None, None, None, None, None);
+        let result3 = classify_acmg(&anno3, None, false, None, None, None, None, None, None, None, None);
         assert!(!result3.criteria.contains(&"PP2"));
     }
 
@@ -880,11 +910,11 @@ mod tests {
     fn test_bp1_fires_only_for_missense_in_a_bp1_listed_gene() {
         ensure_test_pp2_bp1_loaded();
         let anno = dummy_anno_with_gene(FuncClass::NonsynonymousSNV, "BP1GENE");
-        let result = classify_acmg(&anno, None, false, None, None, None, None, None, None);
+        let result = classify_acmg(&anno, None, false, None, None, None, None, None, None, None, None);
         assert!(result.criteria.contains(&"BP1"));
 
         let anno2 = dummy_anno_with_gene(FuncClass::NonsynonymousSNV, "NOTLISTED");
-        let result2 = classify_acmg(&anno2, None, false, None, None, None, None, None, None);
+        let result2 = classify_acmg(&anno2, None, false, None, None, None, None, None, None, None, None);
         assert!(!result2.criteria.contains(&"BP1"));
     }
 
@@ -896,7 +926,7 @@ mod tests {
         // bias rather than artificially suppressing either side.
         ensure_test_pp2_bp1_loaded();
         let anno = dummy_anno_with_gene(FuncClass::NonsynonymousSNV, "AMBIGUOUSGENE");
-        let result = classify_acmg(&anno, None, false, None, None, None, None, None, None);
+        let result = classify_acmg(&anno, None, false, None, None, None, None, None, None, None, None);
         assert!(result.criteria.contains(&"PP2") && result.criteria.contains(&"BP1"));
         assert_eq!(result.score, 0);
     }
@@ -938,7 +968,7 @@ mod tests {
     fn test_ps1_fires_on_same_amino_acid_change_at_a_known_pathogenic_residue() {
         ensure_test_ps1_pm5_loaded();
         let anno = dummy_anno_missense("PS1GENE", 100, "Arg"); // matches the known Gly100Arg exactly
-        let result = classify_acmg(&anno, None, false, None, None, None, None, None, None);
+        let result = classify_acmg(&anno, None, false, None, None, None, None, None, None, None, None);
         assert!(result.criteria.contains(&"PS1"));
         assert!(!result.criteria.contains(&"PM5"));
         assert_eq!(result.score, STRONG);
@@ -948,7 +978,7 @@ mod tests {
     fn test_pm5_fires_on_different_amino_acid_change_at_a_known_pathogenic_residue() {
         ensure_test_ps1_pm5_loaded();
         let anno = dummy_anno_missense("PM5GENE", 200, "His"); // residue 200 known pathogenic only as ->Cys
-        let result = classify_acmg(&anno, None, false, None, None, None, None, None, None);
+        let result = classify_acmg(&anno, None, false, None, None, None, None, None, None, None, None);
         assert!(result.criteria.contains(&"PM5"));
         assert!(!result.criteria.contains(&"PS1"));
         assert_eq!(result.score, MODERATE);
@@ -958,7 +988,7 @@ mod tests {
     fn test_ps1_pm5_do_not_fire_at_an_unlisted_residue() {
         ensure_test_ps1_pm5_loaded();
         let anno = dummy_anno_missense("PS1GENE", 999, "Arg"); // same gene, unlisted codon
-        let result = classify_acmg(&anno, None, false, None, None, None, None, None, None);
+        let result = classify_acmg(&anno, None, false, None, None, None, None, None, None, None, None);
         assert!(!result.criteria.contains(&"PS1"));
         assert!(!result.criteria.contains(&"PM5"));
     }
@@ -973,7 +1003,7 @@ mod tests {
         let mut anno = dummy_anno_with_gene(FuncClass::StopGain, "PS1GENE");
         anno.exonic_func = "stopgain".to_string();
         anno.aa_change_full = "PS1GENE:NM_000001:exon1:c.1A>G:p.Xxx100Arg".to_string();
-        let result = classify_acmg(&anno, None, false, None, None, None, None, None, None);
+        let result = classify_acmg(&anno, None, false, None, None, None, None, None, None, None, None);
         assert!(!result.criteria.contains(&"PS1"));
         assert!(!result.criteria.contains(&"PM5"));
     }
@@ -981,9 +1011,9 @@ mod tests {
     #[test]
     fn test_bp4_requires_at_least_three_of_five_benign_predictors() {
         let anno = dummy_anno(FuncClass::NonsynonymousSNV);
-        let result = classify_acmg(&anno, None, false, None, Some(0.9), Some(0.05), None, None, None);
+        let result = classify_acmg(&anno, None, false, None, Some(0.9), Some(0.05), None, None, None, None, None);
         assert!(!result.criteria.contains(&"BP4"), "2 of 5 benign signals must not be enough for BP4");
-        let result = classify_acmg(&anno, None, false, None, Some(0.9), Some(0.05), Some(5.0), None, None);
+        let result = classify_acmg(&anno, None, false, None, Some(0.9), Some(0.05), Some(5.0), None, None, None, None);
         assert!(result.criteria.contains(&"BP4"));
     }
 
@@ -993,7 +1023,7 @@ mod tests {
     fn test_pp3_revel_very_strong_fires_at_threshold() {
         let anno = dummy_anno(FuncClass::NonsynonymousSNV);
         // REVEL >= 0.932 → PP3_VS (+8)
-        let result = classify_acmg(&anno, None, false, None, None, None, None, Some(0.95), None);
+        let result = classify_acmg(&anno, None, false, None, None, None, None, Some(0.95), None, None, None);
         assert!(result.criteria.contains(&"PP3_VS"), "REVEL 0.95 must fire PP3_VS");
         assert_eq!(result.score, VERY_STRONG);
     }
@@ -1002,7 +1032,7 @@ mod tests {
     fn test_pp3_revel_strong_fires_at_threshold() {
         let anno = dummy_anno(FuncClass::NonsynonymousSNV);
         // 0.773 <= REVEL < 0.932 → PP3_S (+4)
-        let result = classify_acmg(&anno, None, false, None, None, None, None, Some(0.85), None);
+        let result = classify_acmg(&anno, None, false, None, None, None, None, Some(0.85), None, None, None);
         assert!(result.criteria.contains(&"PP3_S"), "REVEL 0.85 must fire PP3_S");
         assert_eq!(result.score, STRONG);
     }
@@ -1011,7 +1041,7 @@ mod tests {
     fn test_pp3_revel_moderate_fires_at_threshold() {
         let anno = dummy_anno(FuncClass::NonsynonymousSNV);
         // 0.644 <= REVEL < 0.773 → PP3_M (+2)
-        let result = classify_acmg(&anno, None, false, None, None, None, None, Some(0.70), None);
+        let result = classify_acmg(&anno, None, false, None, None, None, None, Some(0.70), None, None, None);
         assert!(result.criteria.contains(&"PP3_M"), "REVEL 0.70 must fire PP3_M");
         assert_eq!(result.score, MODERATE);
     }
@@ -1020,7 +1050,7 @@ mod tests {
     fn test_pp3_revel_supporting_fires_at_threshold() {
         let anno = dummy_anno(FuncClass::NonsynonymousSNV);
         // 0.384 <= REVEL < 0.644 → PP3 (+1)
-        let result = classify_acmg(&anno, None, false, None, None, None, None, Some(0.50), None);
+        let result = classify_acmg(&anno, None, false, None, None, None, None, Some(0.50), None, None, None);
         assert!(result.criteria.contains(&"PP3"), "REVEL 0.50 must fire PP3");
         assert_eq!(result.score, SUPPORTING);
     }
@@ -1029,7 +1059,7 @@ mod tests {
     fn test_pp3_revel_gray_zone_does_not_fire() {
         let anno = dummy_anno(FuncClass::NonsynonymousSNV);
         // 0.183 < REVEL < 0.384 — neither PP3 nor BP4 should fire
-        let result = classify_acmg(&anno, None, false, None, None, None, None, Some(0.28), None);
+        let result = classify_acmg(&anno, None, false, None, None, None, None, Some(0.28), None, None, None);
         assert!(!result.criteria.iter().any(|c| c.starts_with("PP3") || c.starts_with("BP4")),
             "REVEL 0.28 is in VUS gray zone — neither PP3 nor BP4 must fire");
     }
@@ -1038,7 +1068,7 @@ mod tests {
     fn test_bp4_revel_supporting_fires_at_threshold() {
         let anno = dummy_anno(FuncClass::NonsynonymousSNV);
         // 0.015 < REVEL <= 0.183 → BP4 (-1)
-        let result = classify_acmg(&anno, None, false, None, None, None, None, Some(0.10), None);
+        let result = classify_acmg(&anno, None, false, None, None, None, None, Some(0.10), None, None, None);
         assert!(result.criteria.contains(&"BP4"), "REVEL 0.10 must fire BP4");
         assert_eq!(result.score, SUPPORTING_BENIGN);
     }
@@ -1047,7 +1077,7 @@ mod tests {
     fn test_bp4_revel_moderate_fires_at_threshold() {
         let anno = dummy_anno(FuncClass::NonsynonymousSNV);
         // REVEL <= 0.015 → BP4_M (-2)
-        let result = classify_acmg(&anno, None, false, None, None, None, None, Some(0.01), None);
+        let result = classify_acmg(&anno, None, false, None, None, None, None, Some(0.01), None, None, None);
         assert!(result.criteria.contains(&"BP4_M"), "REVEL 0.01 must fire BP4_M");
         assert_eq!(result.score, MODERATE_BENIGN);
     }
@@ -1058,7 +1088,7 @@ mod tests {
         // Provide REVEL in Supporting range AND 3 damaging vote signals.
         // REVEL path must win; criteria must be exactly "PP3" (not "PP3_VS" etc.).
         let result = classify_acmg(&anno, None, false, None,
-            Some(0.01), Some(0.95), Some(25.0), Some(0.50), None);
+            Some(0.01), Some(0.95), Some(25.0), Some(0.50), None, None, None);
         assert!(result.criteria.contains(&"PP3"));
         assert!(!result.criteria.contains(&"PP3_VS") && !result.criteria.contains(&"PP3_S")
             && !result.criteria.contains(&"PP3_M"),
@@ -1070,7 +1100,7 @@ mod tests {
         // Code uses strict '>' for BA1 (af > 0.05) — exactly 5% must NOT
         // trigger BA1, but DOES satisfy BS1's '>0.01' in the else-if branch.
         let anno = dummy_anno(FuncClass::Intronic);
-        let result = classify_acmg(&anno, Some(0.05), true, None, None, None, None, None, None);
+        let result = classify_acmg(&anno, Some(0.05), true, None, None, None, None, None, None, None, None);
         assert!(!result.criteria.contains(&"BA1"), "exactly 5% AF must not trigger BA1");
         assert!(result.criteria.contains(&"BS1"), "exactly 5% AF should still satisfy BS1 (>1%)");
     }
@@ -1080,7 +1110,7 @@ mod tests {
         // Code uses strict '>' for BS1 (af > 0.01) — exactly 1% must not
         // trigger BS1, BA1, or PM2 (it's not rare enough for PM2 either).
         let anno = dummy_anno(FuncClass::Intronic);
-        let result = classify_acmg(&anno, Some(0.01), true, None, None, None, None, None, None);
+        let result = classify_acmg(&anno, Some(0.01), true, None, None, None, None, None, None, None, None);
         assert!(!result.criteria.contains(&"BS1"), "exactly 1% AF must not trigger BS1");
         assert!(!result.criteria.contains(&"BA1"));
         assert!(!result.criteria.contains(&"PM2"));
@@ -1089,11 +1119,11 @@ mod tests {
     #[test]
     fn test_bp7_fires_only_on_synonymous() {
         let anno = dummy_anno(FuncClass::SynonymousSNV);
-        let result = classify_acmg(&anno, None, false, None, None, None, None, None, None);
+        let result = classify_acmg(&anno, None, false, None, None, None, None, None, None, None, None);
         assert!(result.criteria.contains(&"BP7"));
 
         let anno2 = dummy_anno(FuncClass::NonsynonymousSNV);
-        let result2 = classify_acmg(&anno2, None, false, None, None, None, None, None, None);
+        let result2 = classify_acmg(&anno2, None, false, None, None, None, None, None, None, None, None);
         assert!(!result2.criteria.contains(&"BP7"));
     }
 
@@ -1105,7 +1135,7 @@ mod tests {
         // classified as exonic/synonymous. Previously ungated despite this
         // module's own doc comment already claiming the check existed.
         let anno = dummy_anno_with_gene_and_splice(FuncClass::SynonymousSNV, "TEST", true);
-        let result = classify_acmg(&anno, None, false, None, None, None, None, None, None);
+        let result = classify_acmg(&anno, None, false, None, None, None, None, None, None, None, None);
         assert!(!result.criteria.contains(&"BP7"),
             "synonymous SNV near a splice boundary must NOT fire BP7");
     }
@@ -1125,6 +1155,7 @@ mod tests {
             Some(0.20), true,           // common in population -> BA1 (strong benign)
             Some("Pathogenic"),
             Some(0.9), Some(0.05), Some(5.0), Some(0.1), Some(0.1), // all benign-direction
+            None, None,
         );
         assert_eq!(result.classification, AcmgClass::Pathogenic);
     }
@@ -1149,7 +1180,7 @@ mod tests {
         // "Pathogenic".
         ensure_test_lof_genes_loaded();
         let anno = dummy_anno_with_gene(FuncClass::StopGain, "LOFGENE");
-        let result = classify_acmg(&anno, None, false, None, None, None, None, None, None);
+        let result = classify_acmg(&anno, None, false, None, None, None, None, None, None, None, None);
         assert!(result.criteria.contains(&"PVS1"));
         assert_eq!(result.classification, AcmgClass::LikelyPathogenic,
             "PVS1 alone (8 points) must land in Likely_pathogenic (6-9), not Pathogenic (>=10)");
@@ -1164,7 +1195,7 @@ mod tests {
         // this fix existed at all.
         ensure_test_lof_genes_loaded();
         let anno = dummy_anno_with_gene(FuncClass::StopGain, "LOFGENE");
-        let result = classify_acmg(&anno, None, true, None, None, None, None, None, None);
+        let result = classify_acmg(&anno, None, true, None, None, None, None, None, None, None, None);
         assert!(result.criteria.contains(&"PVS1") && result.criteria.contains(&"PM2"));
         assert_eq!(result.score, 9);
         assert_eq!(result.classification, AcmgClass::LikelyPathogenic,
@@ -1180,6 +1211,7 @@ mod tests {
         let result = classify_acmg(
             &anno, None, true, None,
             Some(0.01), Some(0.95), Some(25.0), None, None, // 3 damaging signals -> PP3
+            None, None,
         );
         assert!(result.criteria.contains(&"PVS1") && result.criteria.contains(&"PM2")
             && result.criteria.contains(&"PP3"));
@@ -1218,6 +1250,7 @@ mod tests {
             None, true,
             None,
             Some(0.9), Some(0.05), Some(5.0), Some(0.1), Some(0.1), // all benign-direction -> BP4
+            None, None,
         );
         assert!(result.criteria.contains(&"PVS1") && result.criteria.contains(&"PM2")
             && result.criteria.contains(&"BP4"));
@@ -1266,7 +1299,7 @@ mod tests {
                             for &r in &revel {
                                 for &a in &alpha {
                                     let anno = dummy_anno(func.clone());
-                                    let result = classify_acmg(&anno, *af, true, None, s, p, c, r, a);
+                                    let result = classify_acmg(&anno, *af, true, None, s, p, c, r, a, None, None);
                                     checked += 1;
                                     for &(x, y) in forbidden_pairs {
                                         assert!(
@@ -1284,5 +1317,60 @@ mod tests {
             }
         }
         assert!(checked > 10_000, "grid sweep should exercise a large input space, only checked {checked}");
+    }
+
+    // ── SpliceAI PP3 / BP4 tests ────────────────────────────────────────────
+
+    #[test]
+    fn spliceai_pp3_moderate_for_splice_variant() {
+        let anno = dummy_anno(FuncClass::SplicingVariant);
+        // SpliceAI ≥ 0.5, no REVEL → PP3_Splice_M
+        let r = classify_acmg(&anno, None, false, None, None, None, None, None, None, Some(0.6), None);
+        assert!(r.criteria.contains(&"PP3_Splice_M"), "criteria: {:?}", r.criteria);
+        assert!(!r.criteria.contains(&"PP3"), "PP3 fallback must not also fire: {:?}", r.criteria);
+    }
+
+    #[test]
+    fn spliceai_pp3_supporting_for_splice_variant() {
+        let anno = dummy_anno(FuncClass::SplicingVariant);
+        // SpliceAI 0.2–0.49 → PP3_Splice only
+        let r = classify_acmg(&anno, None, false, None, None, None, None, None, None, Some(0.35), None);
+        assert!(r.criteria.contains(&"PP3_Splice"), "criteria: {:?}", r.criteria);
+        assert!(!r.criteria.contains(&"PP3_Splice_M"), "moderate must not fire below 0.5");
+    }
+
+    #[test]
+    fn spliceai_does_not_fire_for_missense() {
+        // When REVEL is present (missense context), SpliceAI PP3 path is skipped
+        let anno = dummy_anno(FuncClass::NonsynonymousSNV);
+        let r = classify_acmg(&anno, None, false, None, None, None, None, Some(0.5), None, Some(0.8), None);
+        // REVEL 0.5 ≥ PP3_REVEL_SUPPORTING (0.384) → PP3; SpliceAI path must be silent
+        assert!(r.criteria.iter().any(|&c| c.starts_with("PP3")), "REVEL PP3 expected");
+        assert!(!r.criteria.contains(&"PP3_Splice") && !r.criteria.contains(&"PP3_Splice_M"),
+            "SpliceAI must not fire for missense: {:?}", r.criteria);
+    }
+
+    #[test]
+    fn spliceai_bp4_for_low_delta() {
+        // SpliceAI < 0.1 on a splice variant → BP4_Splice
+        let anno = dummy_anno(FuncClass::SplicingVariant);
+        let r = classify_acmg(&anno, None, false, None, None, None, None, None, None, Some(0.05), None);
+        assert!(r.criteria.contains(&"BP4_Splice"), "criteria: {:?}", r.criteria);
+        assert!(!r.criteria.contains(&"PP3_Splice") && !r.criteria.contains(&"PP3_Splice_M"),
+            "no PP3 when SpliceAI < 0.1");
+    }
+
+    #[test]
+    fn eve_adds_to_fallback_vote() {
+        // 2 damaging votes (SIFT+PolyPhen) + EVE = 3 → PP3 fires
+        let anno = dummy_anno(FuncClass::NonsynonymousSNV);
+        let r_no_eve = classify_acmg(&anno, None, false, None,
+            Some(0.01), Some(0.95), None, None, None, None, None);
+        assert!(!r_no_eve.criteria.contains(&"PP3"), "only 2 votes without EVE");
+
+        let r_with_eve = classify_acmg(&anno, None, false, None,
+            Some(0.01), Some(0.95), None, None, None, None, Some(0.8));
+        assert!(r_with_eve.criteria.contains(&"PP3"),
+            "3 votes (SIFT+PolyPhen+EVE) should fire PP3: {:?}", r_with_eve.criteria);
     }
 }

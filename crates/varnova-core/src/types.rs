@@ -20,6 +20,61 @@ pub fn normalize_chrom(s: &str) -> String {
     }
 }
 
+/// Structural variant type parsed from VCF symbolic ALT or INFO SVTYPE field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SvType {
+    Del,
+    Dup,
+    Inv,
+    Ins,
+    Bnd,
+    Cnv,
+    Cpx,
+    Other(String),
+}
+
+impl SvType {
+    pub fn from_info(info: &str) -> Option<Self> {
+        info.split(';')
+            .find(|f| f.starts_with("SVTYPE="))
+            .map(|f| match &f[7..] {
+                "DEL" => SvType::Del,
+                "DUP" => SvType::Dup,
+                "INV" => SvType::Inv,
+                "INS" => SvType::Ins,
+                "BND" => SvType::Bnd,
+                "CNV" => SvType::Cnv,
+                "CPX" => SvType::Cpx,
+                other => SvType::Other(other.to_string()),
+            })
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            SvType::Del        => "DEL",
+            SvType::Dup        => "DUP",
+            SvType::Inv        => "INV",
+            SvType::Ins        => "INS",
+            SvType::Bnd        => "BND",
+            SvType::Cnv        => "CNV",
+            SvType::Cpx        => "CPX",
+            SvType::Other(s)   => s,
+        }
+    }
+}
+
+/// High-level variant class — used by the dispatcher to route to the
+/// correct annotation engine (SNV, SV, or mitochondrial).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VariantClass {
+    /// Autosomal/sex-chromosome SNVs, indels, MNVs
+    Snv,
+    /// Structural variants carried as symbolic ALT alleles
+    Sv,
+    /// chrM / MT variants (SNV path + heteroplasmy + MT-specific DBs)
+    Mitochondrial,
+}
+
 impl TryFrom<&str> for Strand {
     type Error = CoreError;
     fn try_from(s: &str) -> Result<Self, Self::Error> {
@@ -47,6 +102,14 @@ pub struct Variant {
     /// Original VCF columns 3–N (ID QUAL FILTER INFO FORMAT sample…) tab-joined.
     /// Populated only when --passthrough is active; None otherwise.
     pub vcf_original: Option<String>,
+    // ── SV fields — None for all SNV/indel variants ──────────────────────────
+    /// SVTYPE parsed from INFO field (DEL/DUP/INV/INS/BND/CNV/CPX).
+    /// Presence of this field is the canonical signal that this is an SV.
+    pub sv_type: Option<SvType>,
+    /// END coordinate parsed from INFO END= field (1-based inclusive).
+    pub sv_end:  Option<u64>,
+    /// SVLEN from INFO (signed; negative for DEL by VCF convention).
+    pub sv_len:  Option<i64>,
 }
 
 impl Variant {
@@ -65,6 +128,27 @@ impl Variant {
 
     pub fn is_indel(&self) -> bool {
         self.is_insertion() || self.is_deletion()
+    }
+
+    pub fn is_sv(&self) -> bool {
+        self.sv_type.is_some()
+    }
+
+    pub fn is_mito(&self) -> bool {
+        self.chrom == "M"
+    }
+
+    /// Route this variant to the correct annotation engine.
+    /// normalize_chrom() is called by VcfReader before Variant construction,
+    /// so chrom is already "M" for all mitochondrial variants.
+    pub fn variant_class(&self) -> VariantClass {
+        if self.sv_type.is_some() {
+            VariantClass::Sv
+        } else if self.chrom == "M" {
+            VariantClass::Mitochondrial
+        } else {
+            VariantClass::Snv
+        }
     }
 }
 

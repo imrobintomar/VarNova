@@ -3,7 +3,9 @@ pub mod db;
 pub mod db_versions;
 pub mod fasta;
 pub mod mrna;
+pub mod mt_db;
 pub mod refgene;
+pub mod sv_db;
 pub mod vcf;
 
 pub use binary_idx::{build_from_annovar_idx, build_from_txt};
@@ -20,5 +22,7 @@ pub fn resolve_mrna_path(gene_db: &std::path::Path) -> Option<std::path::PathBuf
 pub use db::DbLookup;
 pub use fasta::IndexedFasta;
 pub use mrna::MrnaDb;
+pub use mt_db::MtDb;
 pub use refgene::load_refgene;
+pub use sv_db::SvDb;
 pub use vcf::VcfReader;

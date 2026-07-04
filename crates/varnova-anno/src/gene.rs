@@ -684,7 +684,8 @@ mod tests {
     fn snv(chrom: &str, pos: u32, ref_al: &str, alt_al: &str) -> Variant {
         Variant { chrom: chrom.to_string(), start: pos, end: pos,
                   ref_al: ref_al.to_string(), alt_al: alt_al.to_string(),
-                  info: None, tumor_vaf: None, vcf_original: None }
+                  info: None, tumor_vaf: None, vcf_original: None,
+                  sv_type: None, sv_end: None, sv_len: None }
     }
 
     #[test]
