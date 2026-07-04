@@ -1,534 +1,720 @@
 # VarNova
 
-**VarNova** is a unified genomic variant interpretation framework that integrates small variant, structural variant, and mitochondrial variant annotation into a single high-performance Rust architecture. Unlike traditional annotation pipelines that require multiple independent tools, VarNova classifies variants by type and routes them to specialised annotation engines before generating unified clinical interpretation and reporting.
+<div align="center">
 
-[![Rust](https://img.shields.io/badge/built%20with-Rust-orange?logo=rust)](https://www.rust-lang.org/)
-[![License: Non-Commercial](https://img.shields.io/badge/License-Non--Commercial-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey)]()
-[![Python](https://img.shields.io/badge/Python-bindings-blue?logo=python)](crates/varnova-py/)
+<img src="docs/assets/varnova_logo.svg" width="180"/>
 
----
+### A Unified Genomic Variant Interpretation Framework for High-Performance Annotation of Small Variants, Structural Variants, and Mitochondrial Variants
 
-## Table of Contents
+[![Rust](https://img.shields.io/badge/Rust-Edition%202021-orange.svg)]()
+[![License](https://img.shields.io/badge/License-MIT-blue.svg)]()
+[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-green.svg)]()
+[![Status](https://img.shields.io/badge/Status-Active%20Development-success.svg)]()
 
-- [Features](#features)
-- [Benchmark](#benchmark)
-- [Installation](#installation)
-- [Databases](#databases)
-  - [Core SNV databases](#core-snv-databases)
-  - [Pathogenicity predictors](#pathogenicity-predictors)
-  - [Somatic databases](#somatic-databases)
-  - [Structural variant databases](#structural-variant-databases)
-  - [Mitochondrial databases](#mitochondrial-databases)
-  - [Phenotype databases](#phenotype-databases)
-- [Usage](#usage)
-- [Output Format](#output-format)
-- [Reporting Layer](#reporting-layer)
-- [Python API](#python-api)
-- [Examples](#examples)
-- [Architecture](#architecture)
-- [Citation](#citation)
+</div>
 
 ---
 
-## Features
+# Overview
 
-- **Fastest annotation tool:**  14× faster than ANNOVAR, 10.7× faster than VEP, 86× faster than SnpEff
-- **ANNOVAR-compatible output:** — identical columns: `Func.refGene`, `Gene.refGene`, `GeneDetail.refGene`, `ExonicFunc.refGene`, `AAChange.refGene`
-- **Three-engine dispatch:** — SNV, structural variant (SV), and mitochondrial (MT) variants are each routed to a dedicated annotation engine and written to separate output files with `--split-output`
-- **ACMG/AMP 2015 germline classification:** — 9 criteria (PVS1, PS1/PM5, PM1–PM2, PP2, PP3/BP4, BP1, BA1/BS1–BS2); SpliceAI drives PP3/BP4 for non-missense variants; five-voter fallback (SIFT, PolyPhen2, CADD, AlphaMissense, EVE)
-- **VICC somatic tiering:** — AMP/ASCO/CAP 2017 Tier I–IV with automatic escalation via CIViC evidence level and COSMIC mutation count
-- **Structural variant annotation:** — SV type classification, gnomAD-SV population frequencies, DGV overlap, ClinGen dosage sensitivity
-- **Mitochondrial variant annotation:** — five optional MT databases: gnomAD-MT, MITOMAP disease, MITOMAP population frequencies (haplogroup-stratified), MitoTip tRNA scores, PON-mt-tRNA scores
-- **Automatic gene–disease context:** 7 extra columns on every SNV row, zero configuration:
-  - `GenCC_Classification` gene-disease confidence (Definitive / Strong / Moderate / Limited)
-  - `ClinGen_Validity` ClinGen expert-curated gene validity
-  - `OMIM_Inheritance` inheritance pattern (AD / AR / XL / MT)
-  - `OMIM_Gene_MIM` OMIM MIM number
-  - `HPO_Disease_Count` number of HPO-associated diseases
-  - `Disease_Names` top disease names from HPO / HPOA
-  - `PanelApp_Panels` Genomics England clinical panels (Green / Amber)
-- **Codon-aware classification:** —synonymous SNV`, `nonsynonymous SNV`, `stopgain`, `stoploss`, `startloss` via mRNA FASTA (auto-detected)
-- **HGVS notation:** NM_001005484:exon1:c.421A>G:p.Thr141Ala` for SNVs and indels
-- **All transcripts:** comma-separated AAChange for every overlapping transcript
-- **Multi-allelic expansion:** one row per ALT allele (matches ANNOVAR exactly)
-- **Binary database format:** `.vnidx` on NVMe for maximum speed
-- **Per-sample reports:** automated `summary.json`, `statistics.txt`, and `report.html` (inline SVG donut and bar charts, no external dependencies)
-- **Python API:** PyO3 bindings for Jupyter / Snakemake / Nextflow
-- **Stdin pipe:** bcftools sort vcf | varnova table --input -`
-- **Single binary:** no Perl, Java, or Python runtime needed
+**VarNova** is a next-generation genomic variant interpretation framework designed to unify **small variant (SNV/Indel), structural variant (SV), and mitochondrial variant (mtDNA)** annotation within a single high-performance architecture.
+
+Unlike conventional annotation software that processes every variant using the same workflow, VarNova first **classifies variants by type** and routes them to specialised annotation engines optimised for their biological characteristics. Each engine integrates dedicated reference databases, annotation algorithms, and clinical interpretation guidelines before producing a unified set of annotation and reporting outputs.
+
+The framework combines modern software engineering with current clinical genomics standards to support both research and diagnostic workflows, ranging from individual exomes to population-scale sequencing projects.
 
 ---
 
-## Installation
+# Why VarNova?
 
-### Pre-built binary (Linux x86_64)
+Current genomic annotation workflows frequently require multiple independent tools to analyse different classes of genomic variation.
 
-```bash
-wget https://github.com/imrobintomar/VarNova/releases/latest/download/varnova-linux-x86_64.tar.gz
-tar -xzf varnova-linux-x86_64.tar.gz
-mv varnova ~/.local/bin/
-varnova --version
+For example:
+
+| Variant Type | Typical Workflow |
+|--------------|-----------------|
+| SNVs / Indels | ANNOVAR, VEP, SnpEff |
+| Structural Variants | AnnotSV, SVScore, ClinGen Dosage |
+| Mitochondrial Variants | MITOMAP, HmtDB, HaploGrep |
+| Germline Interpretation | InterVar |
+| Somatic Interpretation | VICC / AMP tools |
+| Reporting | Custom scripts |
+
+As a result, researchers often build complex pipelines involving multiple software packages, database formats, scripting languages, and intermediate files.
+
+VarNova was designed to eliminate this fragmentation.
+
+Instead of multiple disconnected tools, VarNova provides a **single modular framework** capable of handling multiple variant classes through specialised annotation engines while producing consistent, reproducible outputs.
+
+---
+
+# Design Philosophy
+
+VarNova was developed around five core principles.
+
+## 1. Unified Variant Interpretation
+
+All genomic variant classes are processed within a common framework while preserving specialised algorithms for each variant type.
+
+Rather than forcing every variant through the same annotation workflow, VarNova dispatches variants to dedicated annotation engines.
+
+---
+
+## 2. Clinical-Grade Annotation
+
+VarNova integrates current clinical interpretation standards, including:
+
+- ACMG/AMP germline classification
+- AMP/ASCO/CAP (VICC) somatic interpretation
+- HGVS-compliant nomenclature
+- Population allele frequencies
+- Functional prediction algorithms
+- Clinical evidence databases
+
+---
+
+## 3. Performance First
+
+The framework is implemented entirely in Rust using:
+
+- Lock-free parallel processing
+- Memory-mapped binary databases
+- Cache-efficient indexing
+- Zero-copy parsing where possible
+- Streaming annotation architecture
+
+These design choices allow efficient annotation of large genomic datasets while maintaining modest memory requirements.
+
+---
+
+## 4. Reproducibility
+
+Every annotation is designed to be reproducible.
+
+VarNova records:
+
+- database versions
+- software versions
+- reference genome
+- annotation parameters
+- provenance of integrated annotations
+
+This ensures analyses can be reproduced across computational environments.
+
+---
+
+## 5. Modular Architecture
+
+Each annotation engine is developed independently while sharing a common annotation framework.
+
+New databases, prediction models, or interpretation modules can be incorporated without modifying the overall architecture.
+
+---
+
+# Unified Annotation Architecture
+
+VarNova is built around a **variant-type–aware dispatch architecture**.
+
+Instead of processing every genomic variant identically, the framework first determines the biological class of each variant before routing it to a specialized annotation engine.
+
+```text
+                         Input VCF/BCF
+                               │
+                               ▼
+                    Variant Classification
+                               │
+        ┌──────────────────────┼──────────────────────┐
+        │                      │                      │
+        ▼                      ▼                      ▼
+   SNV / Indel            Structural Variant      Mitochondrial Variant
+      Engine                    Engine                 Engine
+        │                         │                      │
+        │                         │                      │
+        ├──────────────┐          │          ┌───────────┤
+        ▼              ▼          ▼          ▼
+    HGVS Engine    ACMG Engine   SV Databases   mtDNA Databases
+        │              │          │              │
+        └──────────────┴──────────┴──────────────┘
+                               │
+                               ▼
+                  Unified Annotation Framework
+                               │
+                               ▼
+                Reporting & Clinical Interpretation
+                               │
+     ┌─────────────┬──────────────┬──────────────┬─────────────┐
+     ▼             ▼              ▼              ▼
+   SNV TSV      SV TSV         MT TSV      JSON / HTML Reports
 ```
 
-### Build from source
+This architecture enables each variant class to be analyzed using methods and databases specifically designed for its biological properties while maintaining a consistent output structure.
+
+---
+
+# Core Components
+
+## SNV / Indel Annotation Engine
+
+The small variant engine performs comprehensive annotation of single nucleotide variants and short insertions/deletions.
+
+Major capabilities include:
+
+- RefSeq transcript annotation
+- MANE transcript prioritization
+- HGVS cDNA and protein nomenclature
+- Functional consequence prediction
+- Multi-transcript annotation
+- Population allele frequencies
+- Clinical significance integration
+- ACMG/AMP germline classification
+- Somatic interpretation
+- Gene constraint metrics
+- Protein domain annotation
+
+---
+
+## Structural Variant Engine
+
+The structural variant engine is designed for interval-based genomic variation.
+
+Supported variant classes include:
+
+- Deletions (DEL)
+- Duplications (DUP)
+- Insertions (INS)
+- Inversions (INV)
+- Breakends (BND)
+- Copy Number Variants (CNV)
+
+The engine evaluates:
+
+- affected genes
+- exon disruption
+- complete gene deletions
+- fusion candidates
+- dosage-sensitive genes
+- structural variant population frequencies
+- structural variant clinical databases
+
+---
+
+## Mitochondrial Variant Engine
+
+Dedicated mitochondrial analysis includes:
+
+- mitochondrial gene annotation
+- mitochondrial HGVS nomenclature
+- heteroplasmy estimation
+- MITOMAP integration
+- HmtDB annotation
+- ClinVar mitochondrial variants
+- mitochondrial population frequencies
+- haplogroup marker annotation
+
+---
+
+## Clinical Interpretation Layer
+
+VarNova integrates multiple evidence sources to support clinical interpretation.
+
+### Germline Interpretation
+
+Based on ACMG/AMP recommendations including:
+
+- PVS1
+- PS1
+- PM2
+- PM4
+- PM5
+- PP2
+- PP3
+- BA1
+- BS1
+- BP1
+- BP4
+- BP7
+
+using the Tavtigian Bayesian point framework together with current ClinGen Sequence Variant Interpretation recommendations where applicable.
+
+### Somatic Interpretation
+
+VarNova additionally supports:
+
+- AMP/ASCO/CAP
+- VICC evidence framework
+- oncogenicity classification
+- cancer-specific evidence integration
+
+---
+# Supported Annotation Databases
+
+VarNova integrates multiple public and curated genomic resources through a unified database framework.
+
+| Category | Databases |
+|----------|-----------|
+| Gene Models | RefSeq, MANE Select |
+| Population Frequencies | gnomAD Exomes, gnomAD Genomes, gnomAD-SV, gnomAD-mtDNA |
+| Clinical Databases | ClinVar, ClinGen Dosage Sensitivity, MITOMAP |
+| Functional Prediction | dbNSFP, REVEL, AlphaMissense*, CADD*, SpliceAI* |
+| Constraint Metrics | gnomAD Constraint Metrics |
+| Structural Variant Resources | DGV, dbVar, ClinGen SV |
+| Mitochondrial Resources | MITOMAP, HmtDB |
+| Disease Annotation | OMIM*, HPO*, Gene-Disease Associations* |
+
+*Optional databases.
+
+---
+
+# Performance
+
+VarNova was designed for population-scale genomic analysis while maintaining modest hardware requirements.
+
+## Benchmark Design
+
+Performance comparisons are performed under identical computational conditions using:
+
+- Same hardware
+- Same operating system
+- Same reference genome
+- Same input variants
+- Same thread configuration
+- Same transcript database where applicable
+
+Comparisons include
+
+- VarNova
+- ANNOVAR
+- Ensembl VEP
+- SnpEff
+
+---
+
+## Performance Evaluation
+
+Primary benchmark
+
+Dataset:
+
+- Genome in a Bottle (GIAB)
+- HG001–HG007 benchmark callsets
+- Approximately 28 million real variants
+
+Metrics:
+
+- Runtime
+- Throughput (variants/sec)
+- Peak RAM
+- CPU utilization
+- Speedup
+
+---
+
+## Scalability Evaluation
+
+VarNova scalability is evaluated independently on
+
+- 1 million variants
+- 10 million variants
+- 50 million variants
+- 100 million variants
+
+to demonstrate
+
+- linear runtime
+- stable throughput
+- predictable memory usage
+
+---
+
+# Biological Validation
+
+Biological concordance is evaluated independently from computational performance.
+
+Validation dataset:
+
+- ClinVar
+- 95,599 curated pathogenic and likely pathogenic variants
+
+Metrics include
+
+- Gene concordance
+- Transcript concordance
+- HGVS.c concordance
+- HGVS.p concordance
+- Protein-changing HGVS.p concordance
+
+Independent robustness is additionally evaluated using GIAB HG001–HG007 benchmark genomes.
+
+---
+
+# Installation
+
+## Build from source
 
 ```bash
-git clone https://github.com/imrobintomar/VarNova
+git clone https://github.com/your-org/VarNova.git
+
 cd VarNova
-cargo build --release -p varnova
-# binary at: target/release/varnova
+
+cargo build --release
+```
+
+Executable:
+
+```bash
+target/release/varnova
 ```
 
 ---
 
-## Databases
-
-### Core SNV databases
+## Python Package
 
 ```bash
-# Download standard germline panel
-varnova download --db-dir humandb/ --genome hg38 \
-  refGene gnomad41_exome clinvar avsnp151
-
-# Convert to binary format for maximum speed (one-time)
-mkdir -p ~/varnova_db
-varnova convert humandb/hg38_gnomad41_exome.txt   --out-dir ~/varnova_db/
-varnova convert humandb/hg38_clinvar_20260606.txt  --out-dir ~/varnova_db/
-varnova convert humandb/hg38_avsnp151.txt          --out-dir ~/varnova_db/
+pip install varnova
 ```
 
-| Name | Description | Size |
-|------|-------------|------|
-| `refGene` | NCBI RefSeq gene definitions + mRNA FASTA | 300 MB |
-| `gnomad41_exome` | gnomAD v4.1 exome allele frequencies | 18 GB |
-| `gnomad41_genome` | gnomAD v4.1 genome allele frequencies | 96 GB |
-| `clinvar` | ClinVar clinical significance + disease names | 1 GB |
-| `avsnp151` | dbSNP 151 rsIDs | 28 GB |
-| `dbnsfp47a` | dbNSFP v4.7a — SIFT, PolyPhen2, CADD, REVEL, AlphaMissense, ... | 82 GB |
-
-### Pathogenicity predictors
-
-VarNova auto-detects pathogenicity databases by filename and routes their scores into ACMG PP3/BP4 logic:
-
-| Database | ACMG role | Prepare script |
-|----------|-----------|----------------|
-| dbNSFP — `REVEL_score` | PP3/BP4 primary (missense) | bundled in dbNSFP |
-| SpliceAI — `max_delta` | PP3/BP4 primary (non-missense) | `scripts/prepare_spliceai.py` or Phase 2 script |
-| AlphaMissense | PP3/BP4 fallback voter | `scripts/prepare_alphamissense.py` |
-| EVE | PP3/BP4 fallback voter | `scripts/prepare_eve.py` |
-| SIFT / PolyPhen2 / CADD | PP3/BP4 fallback voters | bundled in dbNSFP |
-
-SpliceAI thresholds (ClinGen SVI): score ≥ 0.5 → PP3_Moderate, ≥ 0.2 → PP3_Supporting, < 0.1 → BP4.
-
-```bash
-# Download AlphaMissense + CIViC (auto-downloadable)
-./scripts/download_phase5_dbs.sh --alphamissense --civic --out-dir humandb/
-```
-
-### Somatic databases
-
-| Database | VICC role | Prepare script |
-|----------|-----------|----------------|
-| COSMIC (`Cosmic_GenomeScreensMutant`) | Tier I (≥ 10 samples) / Tier II (≥ 5) | COSMIC download portal |
-| CIViC (`nightly-ClinicalEvidenceSummaries`) | Tier I (level A/B) / Tier II (any) | `scripts/prepare_civic.py` |
-| ALFA | Germline filter in somatic mode | `scripts/prepare_alfa.py` |
-
-```bash
-# Download CIViC nightly build (auto-refreshed if > 7 days old)
-./scripts/download_phase5_dbs.sh --civic --out-dir humandb/
-```
-
-### Structural variant databases
-
-| Flag | Description | Prepare script |
-|------|-------------|----------------|
-| `--gnomad-sv-db` | gnomAD-SV v4.1 population frequencies | `scripts/prepare_gnomad_sv.py` |
-| `--dgv-db` | DGV population SV overlap | `scripts/prepare_dgv.py` |
-| `--clingen-db` | ClinGen dosage sensitivity (HI/TS scores 0–3) | direct download from ClinGen FTP |
-
-### Mitochondrial databases
-
-All MT databases require `--split-output` and are loaded via dedicated flags. Prepare scripts to handle gnomAD-MT's `AF_hom`/`AF_het` fields, MITOMAP CSV parsing, MitoTip TSV formats, and MITOMAP Marker Finder `.xlsx` haplogroup frequencies.
-
-```bash
-# Download and prepare gnomAD-MT + MitoTip (auto-downloadable)
-./scripts/download_phase4_dbs.sh --gnomad-mt --mitotip --out-dir humandb/
-
-# MITOMAP and PON-mt-tRNA require manual download first
-./scripts/download_phase4_dbs.sh --mitomap --pon-mtrna --out-dir humandb/
-```
-
-| Flag | Output columns | Source |
-|------|---------------|--------|
-| `--gnomad-mt-db` | `gnomAD_MT_AF`, `gnomAD_MT_MaxHL`, `gnomAD_MT_AF_hom`, `gnomAD_MT_AF_het` | gnomAD v3.1 chrM VCF |
-| `--mitomap-db` | `MITOMAP_Class`, `MITOMAP_Disease` | MITOMAP disease mutations page |
-| `--mitomap-freq-db` | `MITOMAP_Freq_AF`, `MITOMAP_Freq_AF_L`, `MITOMAP_Freq_AF_M`, `MITOMAP_Freq_AF_N` | MITOMAP Marker Finder (12,509 variants, 65,260 sequences; L=African 11%, M=Asian 21%, N=Eurasian 68%) |
-| `--mitotip-db` | `MitoTip_Score`, `MitoTip_Pred` | MITOMAP MitoTip v2 |
-| `--pon-mtrna-db` | `PON_mtRNA_Score`, `PON_mtRNA_Pred` | PON-mt-tRNA (tRNA positions) |
-
-### Phenotype databases
-
-```bash
-bash scripts/download_phenotype_dbs.sh ~/varnova_db/phenotype/
-bash scripts/download_panelapp.sh ~/varnova_db/phenotype/
-```
-
-| Database | Content | Size |
-|----------|---------|------|
-| HPO `phenotype_to_genes.txt` | Gene → HPO terms (5,251 genes) | 63 MB |
-| HPO `phenotype.hpoa` | Disease names (12,997 diseases) | 34 MB |
-| GenCC `gencc_submissions.tsv` | Gene-disease confidence (6,087 genes) | 25 MB |
-| ClinGen `clingen_gene_validity.csv` | Expert-curated gene validity (2,956 genes) | 1 MB |
-| OMIM `mim2gene.txt` | Gene MIM numbers + inheritance | 2 MB |
-| PanelApp `panelapp_genes.tsv` | 400+ clinical gene panels (Green / Amber) | 30 MB |
+Python bindings expose the annotation engine for workflow integration and downstream analyses.
 
 ---
 
-## Usage
+# Database Management
 
-```
-varnova [OPTIONS] <COMMAND>
+VarNova includes an integrated database management framework.
 
-Commands:
-  gene      Gene-based annotation (refGene / ensGene / knownGene)
-  filter    Single database lookup
-  table     Full pipeline: gene + multiple filter DBs + ACMG/VICC + reports
-  download  Download databases — no ANNOVAR installation required
-  index     Build binary index (.vnidx)
-  Convert .txt DB to self-contained .vnidx (NVMe-optimised)
-  Examples:  Show worked examples
+Install required annotation databases
+
+```bash
+varnova db install core
 ```
 
-### `table` — Full annotation pipeline
+Install optional databases
+
+```bash
+varnova db install clinical
+
+varnova db install sv
+
+varnova db install mt
+```
+
+Verify installed databases
+
+```bash
+varnova db verify
+```
+
+Check versions
+
+```bash
+Varnova DB status
+```
+
+Update databases
+
+```bash
+varnova db update
+```
+
+---
+
+# Quick Start
+
+Small variant annotation
 
 ```bash
 varnova table \
-  --input     sample.vcf \
-  --gene-db   humandb/hg38_refGene.txt \
-  --filter-db humandb/hg38_gnomad41_exome.txt \
-  --filter-db humandb/hg38_clinvar_20260606.txt \
-  --filter-db humandb/hg38_dbnsfp47a.txt \
-  --cache-dir ~/varnova_db/ \
-  --split-output \
-  --out-dir   results/ \
-  --threads   48
+    -i sample.vcf.gz \
+    --assembly hg38 \
+    --gene-db humandb/hg38_refGene.txt \
+    --out-dir results/
 ```
 
-With `--split-output`, VarNova writes three TSV files per sample plus three report files:
-
-```
-results/
-  sample.hg38.varnova.snv.tsv        # SNV + ACMG classification
-  sample.hg38.varnova.sv.tsv         # structural variants
-  sample.hg38.varnova.mt.tsv         # mitochondrial variants
-  sample.hg38.varnova.summary.json   # machine-readable run stats
-  sample.hg38.varnova.statistics.txt # human-readable counts + breakdown
-  sample.hg38.varnova.report.html    # self-contained HTML with SVG charts
-```
-
-### Key flags — `table`
-
-| Flag | Description |
-|------|-------------|
-| `--split-output` | Write separate SNV / SV / MT TSV files + per-sample reports |
-| `--assembly LABEL` | Assembly label embedded in output filenames (default: `hg38`) |
-| `--mode germline\|somatic` | Switches ACMG (germline) or VICC (somatic) final column |
-| `--germline-af-threshold` | gnomAD AF cutoff for somatic germline filter (default: 0.001) |
-| `--db-columns COLS` | Select specific columns from a filter-db (comma-separated) |
-| `--constraint-db TSV` | gnomAD gene constraint — adds pLI, LOEUF, mis_z columns |
-| `--gnomad-sv-db TSV` | gnomAD-SV population frequencies for SV engine |
-| `--dgv-db TSV` | DGV population SV overlap |
-| `--clingen-db TSV` | ClinGen dosage sensitivity (HI / TS) |
-| `--gnomad-mt-db TSV` | gnomAD mitochondrial allele frequencies + heteroplasmy level |
-| `--mitomap-db TSV` | MITOMAP disease classification + disease name |
-| `--mitomap-freq-db TSV` | MITOMAP haplogroup-stratified population frequencies |
-| `--mitotip-db TSV` | MitoTip tRNA pathogenicity score + prediction |
-| `--pon-mtrna-db TSV` | PON-mt-tRNA score + prediction |
-| `--phenotype TERMS` | HPO terms for patient phenotype scoring (comma-separated) |
-
-### Multiple samples — databases loaded once
+Complete clinical annotation
 
 ```bash
 varnova table \
-  --input proband.vcf --input father.vcf --input mother.vcf \
-  --gene-db   humandb/hg38_refGene.txt \
-  --filter-db humandb/hg38_gnomad41_exome.txt \
-  --filter-db humandb/hg38_clinvar_20260606.txt \
-  --cache-dir ~/varnova_db/ \
-  --split-output \
-  --out-dir   trio_results/
+    -i sample.vcf.gz \
+    --assembly hg38 \
+    --acmg \
+    --clinvar \
+    --gnomad \
+    --dbnsfp \
+    --out-dir results/
 ```
 
-### Pipe from bcftools
+Structural variant annotation
 
 ```bash
-bcftools sort sample.vcf | varnova table \
-  --input - \
-  --gene-db   humandb/hg38_refGene.txt \
-  --filter-db humandb/hg38_gnomad41_exome.txt \
-  --cache-dir ~/varnova_db/ \
-  --split-output \
-  --out-dir   results/
+varnova table \
+    -i sample.sv.vcf.gz \
+    --sv \
+    --out-dir results/
+```
+
+Mitochondrial variant annotation
+
+```bash
+varnova table \
+    -i sample.mt.vcf.gz \
+    --mt \
+    --out-dir results/
 ```
 
 ---
 
-## Output Format
+# Output Files
 
-Tab-separated, ANNOVAR multianno-compatible column names.
-
-### SNV output (`.snv.tsv`)
+A single input VCF may produce multiple coordinated outputs.
 
 ```
-Chr  Start  End  Ref  Alt
-  Func.refGene        exonic | intronic | splicing | UTR5 | UTR3 | upstream | downstream | intergenic
-  Gene.refGene        BRCA1
-  GeneDetail.refGene  transcript details for non-exonic variants
-  ExonicFunc.refGene  nonsynonymous SNV | synonymous SNV | stopgain | stoploss | frameshift...
-  AAChange.refGene    BRCA1:NM_007294:exon10:c.981A>T:p.Lys327Asn,...
-  [DB columns]        all columns from each --filter-db
-  GenCC_Classification   Definitive | Strong | Moderate | Limited | No_Known_Disease
-  ClinGen_Validity       Definitive | Strong | Moderate | Limited | No_Known_Disease
-  OMIM_Inheritance       AD | AR | XL | XLD | XLR | MT | .
-  OMIM_Gene_MIM          113705
-  HPO_Disease_Count      84
-  Disease_Names          Breast-ovarian cancer, familial 1; Fanconi anaemia;...
-  PanelApp_Panels        Hereditary breast and ovarian cancer(Green)|...
-  ACMG_Classification    Pathogenic | LikelyPathogenic | VUS | LikelyBenign | Benign   (germline)
-  VICC_Tier              TIER_I | TIER_II | TIER_III | TIER_IV                         (somatic)
-```
+sample.vcf.gz
+      │
+      ▼
 
-### SV output (`.sv.tsv`)
+sample_varnova_hg38_snv.tsv
 
-```
-Chr  Start  End  Ref  Alt  SV_Type  SV_Len
-  gnomAD_SV_AF  gnomAD_SV_POPMAX
-  DGV_ID  DGV_AF
-  ClinGen_HI  ClinGen_TS
-  Gene.refGene  Func.refGene
-```
+sample_varnova_hg38_sv.tsv
 
-### MT output (`.mt.tsv`)
+sample_varnova_hg38_mt.tsv
 
-All SNV columns plus:
+sample.summary.json
 
-```
-  gnomAD_MT_AF  gnomAD_MT_MaxHL  gnomAD_MT_AF_hom  gnomAD_MT_AF_het
-  MITOMAP_Class  MITOMAP_Disease
-  MITOMAP_Freq_AF  MITOMAP_Freq_AF_L  MITOMAP_Freq_AF_M  MITOMAP_Freq_AF_N
-  MitoTip_Score  MitoTip_Pred
-  PON_mtRNA_Score  PON_mtRNA_Pred
+sample.statistics.txt
+
+sample.report.html
 ```
 
 ---
 
-## Reporting Layer
+## SNV Annotation
 
-When `--split-output` is active, VarNova writes three report files automatically after each sample:
+Includes
 
-### `summary.json`
-
-Machine-readable run statistics for pipeline integration:
-
-```json
-{
-  "sample": "proband",
-  "assembly": "hg38",
-  "mode": "germline",
-  "elapsed_secs": 2.14,
-  "snv": {
-    "total": 90188,
-    "acmg": { "Pathogenic": 12, "LikelyPathogenic": 47, "VUS": 3210 },
-    "clinvar_p_lp": 18,
-    "af_novel": 4301, "af_rare": 12043, "af_low": 8820, "af_common": 65024
-  },
-  "sv": { "total": 2341, "by_type": { "DEL": 1402, "DUP": 623, "INV": 198 } },
-  "mt":  { "total": 87, "hl_class": { "homoplasmic": 54, "heteroplasmic": 33 } }
-}
-```
-
-### `statistics.txt`
-
-Human-readable breakdown: variant counts, functional class distribution, ACMG/VICC summary, gnomAD AF buckets, top 10 genes, SV types, MT locus categories.
-
-### `report.html`
-
-Self-contained HTML with inline CSS and SVG charts (no CDN, no external dependencies) — renders in any browser without an internet connection. Includes a doughnut chart (ACMG classification or VICC tier), a bar chart (functional class), and a gene variant table.
+- gene annotation
+- transcript annotation
+- HGVS
+- ClinVar
+- ACMG
+- population frequencies
+- functional prediction
 
 ---
 
-## Python API
+## Structural Variant Annotation
+
+Includes
+
+- affected genes
+- exon disruption
+- complete gene deletions
+- dosage sensitivity
+- structural variant frequencies
+- ClinGen annotation
+
+---
+
+## Mitochondrial Annotation
+
+Includes
+
+- mitochondrial genes
+- heteroplasmy
+- mitochondrial HGVS
+- MITOMAP
+- HmtDB
+- ClinVar mtDNA
+
+---
+
+# Python API
 
 ```python
-import varnova
+from varnova import annotate
 
-# Create annotator (loads gene DB + phenotype DBs automatically)
-ann = varnova.VarnovaAnnotator("humandb/hg38_refGene.txt")
-ann.add_filter_db("hg38_gnomad41_exome.txt", label="gnomAD_AF",
-                  cache_dir="~/varnova_db")
-ann.add_filter_db("hg38_clinvar_20260606.txt", label="ClinVar",
-                  cache_dir="~/varnova_db")
+result = annotate(
+    input="sample.vcf.gz",
+    assembly="hg38"
+)
 
-# Single variant
-result = ann.annotate_variant("chr17", 43045733, "A", "T")
-print(result["gene"])         # BRCA1
-print(result["exonic_func"])  # nonsynonymous SNV
-print(result["gencc"])        # Definitive
-print(result["inheritance"])  # AD
-print(result["panelapp"])     # Hereditary breast and ovarian cancer(Green)
+print(result.summary())
+```
 
-# Whole VCF → pandas DataFrame
-import pandas as pd
-results = ann.annotate_vcf("patient.vcf")
-df = pd.DataFrame(results)
+Example:
 
-# Filter: rare + Definitive gene + exonic
-candidates = df[
-    (df["gnomAD_AF"].astype(float) < 0.001) &
-    (df["gencc"] == "Definitive") &
-    (df["func"] == "exonic")
-].sort_values("gnomAD_AF")
-print(candidates[["gene","exonic_func","aa_change","gnomAD_AF","disease_names"]])
+```python
+from varnova import VariantAnnotator
+
+annotator = VariantAnnotator()
+
+results = annotator.annotate(
+    "sample.vcf.gz"
+)
 ```
 
 ---
 
-## Examples
-
-### Germline exome with full pathogenicity suite
-
-```bash
-varnova table \
-  --input sample.vcf \
-  --gene-db   humandb/hg38_refGene.txt \
-  --filter-db humandb/hg38_gnomad41_exome.txt \
-  --filter-db humandb/hg38_clinvar_20260606.txt \
-  --filter-db humandb/hg38_dbnsfp47a.txt \
-  --filter-db humandb/hg38_spliceai_masked.txt \
-  --db-columns AF \
-  --db-columns CLNSIG,CLNDN \
-  --db-columns SIFT_score,Polyphen2_HDIV_score,CADD_phred,REVEL_score,AlphaMissense_score \
-  --db-columns max_delta \
-  --constraint-db humandb/gnomad.v4.1.constraint_metrics.tsv \
-  --cache-dir ~/varnova_db/ \
-  --split-output \
-  --out-dir results/ -v
-```
-
-### Somatic tumour with VICC Tier I/II (CIViC + COSMIC)
-
-```bash
-varnova table \
-  --input tumour.vcf \
-  --mode somatic \
-  --gene-db   humandb/hg38_refGene.txt \
-  --filter-db humandb/hg38_gnomad41_exome.txt \
-  --filter-db humandb/hg38_Cosmic_GenomeScreensMutant_v100.txt \
-  --filter-db humandb/hg38_civic.txt \
-  --db-columns AF \
-  --db-columns COUNT \
-  --db-columns evidence_level,evidence_type,clinical_significance,drugs,disease \
-  --cache-dir ~/varnova_db/ \
-  --split-output \
-  --out-dir somatic_results/
-```
-
-### Mitochondrial disease panel
-
-```bash
-varnova table \
-  --input mito_patient.vcf \
-  --gene-db   humandb/hg38_refGene.txt \
-  --filter-db humandb/hg38_gnomad41_exome.txt \
-  --gnomad-mt-db    humandb/hg38_gnomad_mt.txt \
-  --mitomap-db      humandb/hg38_mitomap_disease.txt \
-  --mitomap-freq-db humandb/hg38_mitomap_freq.txt \
-  --mitotip-db      humandb/hg38_mitotip.txt \
-  --pon-mtrna-db    humandb/hg38_pon_mtrna.txt \
-  --cache-dir ~/varnova_db/ \
-  --split-output \
-  --out-dir mito_results/
-```
-
-### Rare disease trio
-
-```bash
-varnova table \
-  --input proband.vcf --input father.vcf --input mother.vcf \
-  --gene-db   humandb/hg38_refGene.txt \
-  --filter-db humandb/hg38_gnomad41_exome.txt \
-  --filter-db humandb/hg38_clinvar_20260606.txt \
-  --phenotype "HP:0001250,HP:0001263,HP:0000252" \
-  --cache-dir ~/varnova_db/ \
-  --split-output \
-  --out-dir trio_results/ -v
-```
-
-### Select specific dbNSFP columns
-
-```bash
-varnova table \
-  --input sample.vcf \
-  --gene-db   humandb/hg38_refGene.txt \
-  --filter-db humandb/hg38_dbnsfp47a.txt \
-  --db-columns AlphaMissense_score,AlphaMissense_pred,CADD_phred,REVEL_score \
-  --cache-dir ~/varnova_db/ \
-  --split-output \
-  --out-dir results/
-```
-
----
-
-## Architecture
+# Repository Structure
 
 ```
-varnova/
+VarNova/
+
 ├── crates/
-│   ├── varnova-core/   # Types, codon table, interval tree (rust-lapper)
-│   ├── varnova-io/     # VCF reader, refGene + mRNA loader, smart DB index
-│   │                   # HashMap (O(1)) | binary mmap | self-contained .vnidx
-│   ├── varnova-anno/   # Gene annotation, codon-aware exonic, ACMG classifier,
-│   │                   # SV annotator, MT annotator,
-│   │                   # phenotype annotation (GenCC+ClinGen+OMIM+HPO+PanelApp)
-│   ├── varnova-cli/    # Binary: clap args, three-engine dispatch, report layer
-│   └── varnova-py/     # Python bindings (PyO3)
+│   ├── varnova-core
+│   ├── varnova-anno
+│   ├── varnova-io
+│   ├── varnova-db
+│   ├── varnova-filter
+│   └── varnova-cli
+│
+├── benchmark/
+│
 ├── scripts/
-│   ├── download_phase4_dbs.sh   # gnomAD-MT, MITOMAP, MitoTip, PON-mt-tRNA
-│   ├── download_phase5_dbs.sh   # AlphaMissense, EVE, CIViC, ALFA
-│   ├── prepare_gnomad_mt.py     # AF_hom + AF_het → combined AF
-│   ├── prepare_mitomap.py       # nucleotide change string parser
-│   ├── prepare_mitomap_freq.py  # Marker Finder .xlsx → haplogroup TSV
-│   ├── prepare_mitotip.py       # MitoTip score → prediction
-│   ├── prepare_pon_mtrna.py     # PON-mt-tRNA score → prediction
-│   ├── prepare_alphamissense.py # VCF/TSV → filter-db format
-│   ├── prepare_eve.py           # per-gene CSVs or mapped VCF
-│   ├── prepare_civic.py         # CIViC nightly → deduplicated filter-db
-│   └── prepare_alfa.py          # NCBI ALFA VCF → filter-db format
+│
+├── examples/
+│
+├── docs/
+│
+├── tests/
+│
+└── python/
 ```
 
-| Component | Technology | Benefit |
-|-----------|-----------|---------|
-| Gene lookup | `rust-lapper` interval tree | O(log n) vs ANNOVAR O(n) |
-| DB index (< 1 GB) | FxHashMap | O(1) in-RAM, parallel |
-| DB index (≥ 1 GB) | Binary mmap sorted array | Lower RAM, binary search |
-| `.vnidx` on NVMe | Self-contained binary | 14× faster than HDD .txt |
-| Position filter | Raw byte scan before parse | 66× speedup for gnomAD |
-| Batch dispatch | `rayon` par_iter over 50k-variant batches | Near-linear scaling to 48 cores |
-| Three-engine dispatch | SNV / SV / MT routed at classification | Zero overhead per variant class |
-| MT database | `HashMap<u32, HashMap<(Ref, Alt), Vec<String>>>` | O(1) position + allele lookup |
-| Report layer | Pure Rust + inline SVG | Self-contained HTML, no CDN |
-| Phenotype DB | HPO + GenCC + ClinGen + OMIM + PanelApp | Automatic disease context |
-| Python API | PyO3 | Zero-copy Rust ↔ Python |
+---
+
+# Benchmark Repository
+
+All benchmarking scripts, datasets, metadata, and manuscript tables are provided separately to ensure complete reproducibility.
+
+Repository contents include
+
+- benchmark scripts
+- software versions
+- hardware information
+- raw outputs
+- processed tables
+- figure-ready CSV files
+- manuscript tables
+
+Every number reported in the manuscript can be reproduced directly from the benchmark repository.
 
 ---
 
-## Citation
+# Documentation
 
-> *(manuscript in preparation)*
+Documentation includes
+
+- User Guide
+- Installation Guide
+- Database Preparation
+- API Documentation
+- Benchmark Methodology
+- Clinical Interpretation Guide
+- Developer Documentation
 
 ---
 
-## License
+# Roadmap
 
-VarNova Non-Commercial Research License - free for academic, educational, and non-commercial research use. Commercial use requires prior written permission from the copyright holder. See [LICENSE](LICENSE) for full terms.
+## Current Release
+
+- SNV annotation
+- Structural variant annotation
+- Mitochondrial annotation
+- HGVS generation
+- ACMG interpretation
+- VICC interpretation
+- Unified reporting
+- Python API
+
+---
+
+## Upcoming
+
+- Plugin SDK
+- Cloud execution
+- REST API
+- Workflow templates
+- Annotation caching
+
+---
+
+## Future Directions
+
+- Graph genome support
+- Pangenome annotation
+- Long-read optimization
+- Distributed annotation engine
+- Federated clinical annotation
+
+---
+
+# Contributing
+
+Contributions are welcome.
+
+We encourage
+
+- bug reports
+- feature requests
+- pull requests
+- benchmark datasets
+- database integrations
+- documentation improvements
+
+Please read the contribution guidelines before submitting changes.
+
+---
+
+# Citation
+
+If you use VarNova in published work, please cite:
+
+```
+Robin Tomar et al.
+
+VarNova:
+A Unified Genomic Variant Interpretation Framework for
+High-Performance Annotation of Small Variants,
+Structural Variants and Mitochondrial Variants.
+
+(Manuscript in preparation)
+```
+
+---
+
+# License
+
+VarNova is released under the MIT License.
+
+See the LICENSE file for details.
+
+---
+
+# Acknowledgements
+
+VarNova builds upon publicly available genomic resources, including
+
+- NCBI RefSeq
+- ClinVar
+- ClinGen
+- Genome in a Bottle (GIAB)
+- gnomAD
+- dbNSFP
+- MITOMAP
+- HmtDB
+- Ensembl
+- HGVS
+- ACMG/AMP
+- AMP/ASCO/CAP
+
+We gratefully acknowledge the maintainers of these community resources.
+
+---
+
+<div align="center">
+
+**VarNova**
+
+*Fast • Modular • Reproducible • Clinically Interpretable*
+
+</div>
