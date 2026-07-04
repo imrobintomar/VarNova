@@ -1,9 +1,13 @@
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use rayon::prelude::*;
+
+mod report;
+use report::RunStats;
 
 use varnova_anno::{annotate_filter, annotate_gene, gene::{annotate_gene_thresh, load_mane_select},
                   PhenotypeDb, gene_disease_columns, phenotype::phenotype_score,
@@ -1230,6 +1234,8 @@ fn run_table(args: TableArgs) -> Result<()> {
         let mut count = 0usize;
         let mut sv_count  = 0usize;
         let mut mt_count  = 0usize;
+        let mut run_stats = RunStats::default();
+        let start_time = Instant::now();
         // Batch the VCF read and parallelize ACROSS VARIANTS instead of across
         // the (small, fixed) filter-DB list. The old per-variant par_iter()
         // over `dbs` only ever fanned out to num_filter_dbs threads (3 in a
@@ -1314,9 +1320,21 @@ fn run_table(args: TableArgs) -> Result<()> {
 
             for (class, line) in &results {
                 match class {
-                    VariantClass::Snv           => { writeln!(snv_writer, "{line}")?; count    += 1; }
-                    VariantClass::Sv            => { writeln!(sv_writer,  "{line}")?; sv_count += 1; }
-                    VariantClass::Mitochondrial => { writeln!(mt_writer,  "{line}")?; mt_count += 1; }
+                    VariantClass::Snv => {
+                        writeln!(snv_writer, "{line}")?;
+                        count += 1;
+                        run_stats.accumulate_snv(line, somatic_mode, gnomad_col_offset, clinvar_col_offset);
+                    }
+                    VariantClass::Sv => {
+                        writeln!(sv_writer, "{line}")?;
+                        sv_count += 1;
+                        run_stats.accumulate_sv(line);
+                    }
+                    VariantClass::Mitochondrial => {
+                        writeln!(mt_writer, "{line}")?;
+                        mt_count += 1;
+                        run_stats.accumulate_mt(line);
+                    }
                 }
             }
 
@@ -1331,6 +1349,21 @@ fn run_table(args: TableArgs) -> Result<()> {
 
         if args.split_output {
             log::info!("[{}/{}] done: snv={} sv={} mt={}", idx + 1, n_samples, count, sv_count, mt_count);
+            let elapsed = start_time.elapsed().as_secs_f64();
+            let report_dir = args.out_dir.as_ref().unwrap();
+            let asm = &args.assembly;
+            let json_path = report_dir.join(format!("{sample}.{asm}.varnova.summary.json"));
+            let txt_path  = report_dir.join(format!("{sample}.{asm}.varnova.statistics.txt"));
+            let html_path = report_dir.join(format!("{sample}.{asm}.varnova.report.html"));
+            if let Err(e) = run_stats.write_json(&json_path, sample, asm, elapsed, somatic_mode) {
+                log::warn!("Could not write summary JSON: {e}");
+            }
+            if let Err(e) = run_stats.write_txt(&txt_path, sample, asm, elapsed, somatic_mode) {
+                log::warn!("Could not write statistics TXT: {e}");
+            }
+            if let Err(e) = run_stats.write_html(&html_path, sample, asm, elapsed, somatic_mode) {
+                log::warn!("Could not write HTML report: {e}");
+            }
         } else {
             let out_label = match &args.out_dir {
                 Some(p) if out_is_file => p.display().to_string(),
