@@ -87,9 +87,6 @@ run_rep() {
     log "    wall=${wall_sec}s  RAM=${peak_mb}MB  var/s=${vps}"
 }
 
-# Temporary ANNOVAR input (convert once, reuse across reps)
-ANNOVAR_INPUT="${OUT_DIR}/annovar_input.avinput"
-
 # ── VarNova ───────────────────────────────────────────────────────────────────
 log ""
 log "--- VarNova (${N_REPS} reps) ---"
@@ -99,21 +96,37 @@ for rep in $(seq 1 "${N_REPS}"); do
             --input "${GIAB_MERGED}" \
             --gene-db "${ANNOVAR_DB}/hg38_refGene.txt" \
             --threads "${THREADS}" \
-            --out-dir /dev/null \
-            2>/dev/null || true
+            -o "${OUT_DIR}/varnova_rep${rep}.tsv"
 done
 
 # ── ANNOVAR ───────────────────────────────────────────────────────────────────
 log ""
 log "--- ANNOVAR (convert once, then ${N_REPS} reps) ---"
+ANNOVAR_INPUT="${OUT_DIR}/annovar_input.avinput"
 if [[ ! -f "${ANNOVAR_INPUT}" ]]; then
-    log "  Converting VCF → avinput ..."
+    log "  Converting VCF → avinput (~10 min for 28M variants) ..."
+    # Do NOT use -includeinfo: we only need 5-column avinput for gene annotation,
+    # and -includeinfo inflates the file 10× and may cause conversion errors.
     perl "${ANNOVAR_CONVERT_PL}" \
         -format vcf4 "${GIAB_MERGED}" \
         -outfile "${OUT_DIR}/annovar_input" \
-        -includeinfo 2>"${OUT_DIR}/annovar_convert.log" || true
+        2>"${OUT_DIR}/annovar_convert.log"
+
+    # ANNOVAR may use a slightly different output filename — find it robustly
+    if [[ ! -f "${ANNOVAR_INPUT}" ]]; then
+        FOUND=$(ls "${OUT_DIR}"/annovar_input*.avinput "${OUT_DIR}"/annovar_input \
+                2>/dev/null | head -1 || echo "")
+        if [[ -n "${FOUND}" && -f "${FOUND}" ]]; then
+            log "  Located ANNOVAR input at: ${FOUND}"
+            ANNOVAR_INPUT="${FOUND}"
+        else
+            log "  ANNOVAR convert log (last 20 lines):" >&2
+            tail -20 "${OUT_DIR}/annovar_convert.log" >&2
+            die "ANNOVAR conversion produced no output — check ${OUT_DIR}/annovar_convert.log"
+        fi
+    fi
+    log "  ANNOVAR input: ${ANNOVAR_INPUT} ($(wc -l < "${ANNOVAR_INPUT}") lines)"
 fi
-require_file "${ANNOVAR_INPUT}"
 
 for rep in $(seq 1 "${N_REPS}"); do
     run_rep "ANNOVAR" "${rep}" \
@@ -140,15 +153,16 @@ for rep in $(seq 1 "${N_REPS}"); do
 done
 
 # ── SnpEff ────────────────────────────────────────────────────────────────────
+# SnpEff writes annotated VCF to stdout; timed_run captures this to the log file.
+# Do NOT pass -o (that flag sets output format, not output path).
 log ""
 log "--- SnpEff (${N_REPS} reps) ---"
 for rep in $(seq 1 "${N_REPS}"); do
     run_rep "SnpEff" "${rep}" \
         conda run -n snpeff \
             java -Xmx32g -jar "${SNPEFF_JAR}" \
-            ann -v "${SNPEFF_DB}" -noStats -noLog -noDownload \
-            "${GIAB_MERGED}" \
-            -o "${OUT_DIR}/snpeff_rep${rep}.vcf"
+            ann "${SNPEFF_DB}" -noStats -noLog \
+            "${GIAB_MERGED}"
 done
 
 # ── Summarise: mean ± SD per tool ─────────────────────────────────────────────
