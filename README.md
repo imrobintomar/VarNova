@@ -2,7 +2,7 @@
 
 <div align="center">
 
-<img src="docs/assets/VarNova_logo.png" width="280"/>
+<img src="docs/assets/VarNova_logo.png" width="=480"/>
 
 ### A Unified Genomic Variant Interpretation Framework for High-Performance Annotation of Small Variants, Structural Variants, and Mitochondrial Variants
 
