@@ -2,7 +2,7 @@
 
 <div align="center">
 
-<img src="docs/assets/varnova_logo.svg" width="180"/>
+<img src="docs/assets/VarNova_logo.png" width="180"/>
 
 ### A Unified Genomic Variant Interpretation Framework for High-Performance Annotation of Small Variants, Structural Variants, and Mitochondrial Variants
 
@@ -117,34 +117,7 @@ VarNova is built around a **variant-type–aware dispatch architecture**.
 
 Instead of processing every genomic variant identically, the framework first determines the biological class of each variant before routing it to a specialized annotation engine.
 
-```text
-                         Input VCF/BCF
-                               │
-                               ▼
-                    Variant Classification
-                               │
-        ┌──────────────────────┼──────────────────────┐
-        │                      │                      │
-        ▼                      ▼                      ▼
-   SNV / Indel            Structural Variant      Mitochondrial Variant
-      Engine                    Engine                 Engine
-        │                         │                      │
-        │                         │                      │
-        ├──────────────┐          │          ┌───────────┤
-        ▼              ▼          ▼          ▼
-    HGVS Engine    ACMG Engine   SV Databases   mtDNA Databases
-        │              │          │              │
-        └──────────────┴──────────┴──────────────┘
-                               │
-                               ▼
-                  Unified Annotation Framework
-                               │
-                               ▼
-                Reporting & Clinical Interpretation
-                               │
-     ┌─────────────┬──────────────┬──────────────┬─────────────┐
-     ▼             ▼              ▼              ▼
-   SNV TSV      SV TSV         MT TSV      JSON / HTML Reports
+```<img src="docs/assets/VarNovaWorkflow.png" width="180"/>
 ```
 
 This architecture enables each variant class to be analyzed using methods and databases specifically designed for its biological properties while maintaining a consistent output structure.
