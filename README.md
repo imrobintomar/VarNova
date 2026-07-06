@@ -117,7 +117,12 @@ VarNova is built around a **variant-type–aware dispatch architecture**.
 
 Instead of processing every genomic variant identically, the framework first determines the biological class of each variant before routing it to a specialized annotation engine.
 
-```<img src="docs/assets/VarNovaWorkflow.png" width="180"/>
+```
+<div align="center">
+
+<img src="docs/assets/VarNovaWorkflow.png" width="=480"/>
+
+</div>
 ```
 
 This architecture enables each variant class to be analyzed using methods and databases specifically designed for its biological properties while maintaining a consistent output structure.
