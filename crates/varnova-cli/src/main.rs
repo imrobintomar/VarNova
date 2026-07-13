@@ -1250,6 +1250,7 @@ fn run_table(args: TableArgs) -> Result<()> {
         // indexed (order-preserving) collect, not first-come-first-served.
         const BATCH_SIZE: usize = 50_000;
         let mut batch: Vec<varnova_core::types::Variant> = Vec::with_capacity(BATCH_SIZE);
+        let mut last_chrom = String::new();
         loop {
             batch.clear();
             while batch.len() < BATCH_SIZE {
@@ -1262,6 +1263,19 @@ fn run_table(args: TableArgs) -> Result<()> {
                 break;
             }
             let batch_len = batch.len();
+
+            // Chromosome eviction: when we start a new chromosome, the previous
+            // one is fully annotated — release its mmap pages across all filter DBs.
+            // MADV_DONTNEED on file-backed mmap is safe: pages re-read from NVMe
+            // if ever needed again (they won't be — VCF is sorted by chrom).
+            // Typical RSS saving: ~2–4 GB per evicted chromosome.
+            let batch_first_chrom = batch[0].chrom.as_str();
+            if !last_chrom.is_empty() && batch_first_chrom != last_chrom.as_str() {
+                for db in &dbs {
+                    db.evict_chrom(&last_chrom);
+                }
+                log::debug!("evicted chrom {} pages from {} filter DBs", last_chrom, dbs.len());
+            }
 
             // Dispatch: each variant goes to SNV, SV, or MT engine based on class.
             // In legacy mode all variants are SNV-path (SVs still skipped by vcf.rs).
@@ -1341,6 +1355,11 @@ fn run_table(args: TableArgs) -> Result<()> {
             let total = count + sv_count + mt_count;
             log::info!("  [{}/{}] {} variants processed (snv={} sv={} mt={})...",
                        idx + 1, n_samples, total, count, sv_count, mt_count);
+
+            if let Some(last_v) = batch.last() {
+                last_chrom.clear();
+                last_chrom.push_str(&last_v.chrom);
+            }
 
             if batch_len < BATCH_SIZE {
                 break; // EOF reached mid-batch

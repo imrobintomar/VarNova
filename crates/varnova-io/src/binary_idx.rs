@@ -20,7 +20,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write as IoWrite};
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
-use memmap2::Mmap;
+use memmap2::{Advice, Mmap};
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -65,14 +65,15 @@ impl Entry {
 // ── Reader ────────────────────────────────────────────────────────────────────
 
 pub struct BinaryIndex {
-    mmap:         Mmap,
-    bin_size:     u32,
-    n_entries:    u64,
-    entry_offset: usize,
-    entry_size:   usize,          // 21 for v1, 25 for v2
-    pub version:  IdxVersion,
-    pub headers:  Vec<String>,
-    chrom_ids:    std::collections::HashMap<String, u8>,
+    mmap:              Mmap,
+    bin_size:          u32,
+    n_entries:         u64,
+    entry_offset:      usize,
+    entry_size:        usize,     // 21 for v1, 25 for v2
+    data_section_start: usize,   // byte offset where data section begins (0 for v1)
+    pub version:       IdxVersion,
+    pub headers:       Vec<String>,
+    chrom_ids:         std::collections::HashMap<String, u8>,
 }
 
 /// Whether the index is self-contained (v2) or index-only pointing into .txt (v1)
@@ -126,6 +127,15 @@ impl BinaryIndex {
             Vec::new()
         };
 
+        let data_section_start = idx_section + n_entries as usize * ENTRY_SIZE;
+
+        // Index section: binary-searched on every lookup — preload into page cache.
+        // MADV_RANDOM on the data section was tested and reverted: it eliminates
+        // kernel readahead but causes 460× more individual page faults (186M vs 404k),
+        // tripling sys-time. The kernel's default readahead is net-positive here.
+        let idx_len = data_section_start.saturating_sub(idx_section);
+        let _ = mmap.advise_range(Advice::WillNeed, idx_section, idx_len);
+
         let size_mb = path.metadata()
             .map(|m| m.len() as f64 / 1_048_576.0)
             .unwrap_or(0.0);
@@ -139,6 +149,7 @@ impl BinaryIndex {
             mmap, bin_size, n_entries,
             entry_offset: idx_section,
             entry_size: ENTRY_SIZE,
+            data_section_start,
             version: IdxVersion::V2,
             headers, chrom_ids,
         })
@@ -172,6 +183,7 @@ impl BinaryIndex {
             mmap, bin_size, n_entries,
             entry_offset,
             entry_size: ENTRY_V1,
+            data_section_start: 0,
             version: IdxVersion::V1,
             headers: Vec::new(),
             chrom_ids,
@@ -272,6 +284,59 @@ impl BinaryIndex {
             }
         }
         vec![]
+    }
+
+    /// Release the physical pages for a finished chromosome back to the OS.
+    /// Safe for file-backed mmap: kernel re-reads from disk if needed,
+    /// but we process chromosomes in order so these pages are never touched again.
+    /// Typical saving: ~1/25 of total DB size per chromosome evicted.
+    pub fn evict_chrom(&self, chrom: &str) {
+        if self.version != IdxVersion::V2 { return; }
+        let chrom_owned = varnova_core::types::normalize_chrom(chrom);
+        let id = match self.chrom_ids.get(chrom_owned.as_str())
+            .or_else(|| self.chrom_ids.get(chrom)) {
+            Some(id) => *id,
+            None => return,
+        };
+
+        let n    = self.n_entries as usize;
+        let base = self.entry_offset;
+        let esz  = self.entry_size;
+
+        // Binary search: first entry with chrom_id == id
+        let mut lo = 0usize; let mut hi = n;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let e = self.read_entry(base + mid * esz);
+            if e.chrom_id < id { lo = mid + 1; } else { hi = mid; }
+        }
+        let first = lo;
+        if first >= n { return; }
+        if self.read_entry(base + first * esz).chrom_id != id { return; }
+
+        // Binary search: first entry with chrom_id > id (exclusive upper bound)
+        let mut lo = first; let mut hi = n;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let e = self.read_entry(base + mid * esz);
+            if e.chrom_id <= id { lo = mid + 1; } else { hi = mid; }
+        }
+        let last_excl = lo;
+        if last_excl <= first { return; }
+
+        let first_e = self.read_entry(base + first * esz);
+        let last_e  = self.read_entry(base + (last_excl - 1) * esz);
+        let data_start = first_e.data_off as usize;
+        let data_end   = last_e.data_off as usize + last_e.data_len as usize;
+        if data_end <= data_start || data_end > self.mmap.len() { return; }
+
+        let _ = unsafe {
+            self.mmap.unchecked_advise_range(
+                memmap2::UncheckedAdvice::DontNeed,
+                data_start,
+                data_end - data_start,
+            )
+        };
     }
 
     pub fn resolve_columns(&self, spec: &str) -> Vec<(String, usize)> {

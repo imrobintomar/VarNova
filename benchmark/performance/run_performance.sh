@@ -10,8 +10,14 @@
 #   • Speedup relative to each comparator
 #
 # Dataset : All 7 GIAB benchmark VCFs merged (~28M real variants, GRCh38 v4.2.1)
-# Mode    : Gene annotation only — the only mode that is directly comparable
-#           across all four tools without requiring additional databases
+# Mode    : Full pipeline — gene annotation + filter DBs.
+#           VarNova + ANNOVAR: same files, same versions (RefSeq gene model,
+#             gnomAD v4.1.1 exome, avsnp151, ClinVar 2026-06, dbNSFP 4.7a).
+#           VEP: Ensembl v115 cache + --af_gnomade + --custom ClinVar + dbNSFP.
+#                Falls back to Ensembl gene model until RefSeq cache downloads.
+#           SnpEff: GRCh38.mane.1.2.refseq (MANE+RefSeq) + SnpSift gnomAD
+#                   v4.1.1 exome + ClinVar + dbNSFP via parity VCFs.
+#           Gene model differences documented in config.sh.
 # Threads : 24 (practical optimum from VarNova's own scalability study)
 # Reps    : 3 independent runs per tool
 #
@@ -19,6 +25,9 @@
 #       This benchmark measures computational efficiency only.
 #       Biological accuracy is evaluated separately in benchmark/giab/ and
 #       benchmark/clinvar/.
+#
+# Filter DB setup: run benchmark/convert_databases.sh once to build .vnidx
+# files in ${VNIDX_CACHE} before running this benchmark.
 #
 # Usage:
 #   bash benchmark/performance/run_performance.sh [--out-dir DIR]
@@ -49,7 +58,8 @@ log "==================================================================="
 
 # ── Prerequisites ─────────────────────────────────────────────────────────────
 require_file "${VARNOVA}"
-require_file "${ANNOVAR_PL}"
+require_file "${ANNOVAR_TABLE_PL}"
+require_file "${ANNOVAR_CONVERT_PL}"
 require_file "${GIAB_MERGED}"
 
 N_VARIANTS=$(count_vcf "${GIAB_MERGED}")
@@ -72,47 +82,74 @@ echo -e "Tool\tRep\tVariants\tWall_sec\tCPU_sec\tPeakRAM_MB\tVar_per_sec" \
     > "${RAW_TSV}"
 
 # ── Helper: run one replicate, append to RAW_TSV ─────────────────────────────
+# $1=tool $2=rep $3=expected_output (file that must exist and be non-empty after run)
+# remaining args = command to execute
 run_rep() {
     local tool="$1"
     local rep="$2"
+    local expected_out="$3"
     local log_file="${OUT_DIR}/${tool}_rep${rep}.log"
-    shift 2
+    shift 3
 
     log "  [${tool}] replicate ${rep}/${N_REPS} ..."
-    read wall_sec cpu_sec peak_mb < <(timed_run "${log_file}" "$@")
+    read -r wall_sec cpu_sec peak_mb < <(timed_run "${log_file}" "$@")
     local vps
     vps=$(awk "BEGIN{printf \"%.0f\", ${N_VARIANTS}/(${wall_sec}+0.001)}")
+
+    # Validate output was produced — a crash under set +e still reaches here
+    if [[ -n "${expected_out}" && ( ! -f "${expected_out}" || ! -s "${expected_out}" ) ]]; then
+        log "  ERROR: [${tool}] rep ${rep} produced no output at ${expected_out}"
+        log "         Check ${log_file} for details. Skipping TSV entry."
+        return 1
+    fi
+
     echo -e "${tool}\t${rep}\t${N_VARIANTS}\t${wall_sec}\t${cpu_sec}\t${peak_mb}\t${vps}" \
         >> "${RAW_TSV}"
     log "    wall=${wall_sec}s  RAM=${peak_mb}MB  var/s=${vps}"
 }
 
 # ── VarNova ───────────────────────────────────────────────────────────────────
+# Full pipeline: gene + gnomAD + avsnp151 + ClinVar + dbNSFP
+# --cache-dir lets VarNova load .vnidx files instead of raw .txt (RAM: ~500 MB)
+# Run benchmark/convert_databases.sh first to build the .vnidx files.
 log ""
-log "--- VarNova (${N_REPS} reps) ---"
+log "--- VarNova (${N_REPS} reps, full pipeline with filter DBs) ---"
+
+# Verify filter DBs exist before starting
+# NOTE: FILTER_GNOMAD_V2_VCF is intentionally NOT used here — it is gnomAD v2.1
+# (2017 GATK liftover), which conflicts with FILTER_GNOMAD411_EXOME (v4.1.1).
+# VarNova uses gnomAD v4.1.1 exome to match ANNOVAR exactly.
+for _db in "${FILTER_AVSNP151}" "${FILTER_GNOMAD411_EXOME}" "${FILTER_CLINVAR}" "${FILTER_DBNSFP}"; do
+    require_file "${_db}"
+done
+
 for rep in $(seq 1 "${N_REPS}"); do
-    run_rep "VarNova" "${rep}" \
+    run_rep "VarNova" "${rep}" "${OUT_DIR}/varnova_rep${rep}.tsv" \
         "${VARNOVA}" table \
-            --input "${GIAB_MERGED}" \
+            --input   "${GIAB_MERGED}" \
             --gene-db "${ANNOVAR_DB}/hg38_refGene.txt" \
+            --filter-db "${FILTER_AVSNP151}" \
+            --filter-db "${FILTER_GNOMAD411_EXOME}" \
+            --filter-db "${FILTER_CLINVAR}" \
+            --filter-db "${FILTER_DBNSFP}" \
+            --cache-dir "${VNIDX_CACHE}" \
             --threads "${THREADS}" \
             -o "${OUT_DIR}/varnova_rep${rep}.tsv"
 done
 
 # ── ANNOVAR ───────────────────────────────────────────────────────────────────
+# Full pipeline via table_annovar.pl: refGene + avsnp151 + gnomad411_exome + clinvar + dbnsfp
+# Conversion from VCF to avinput is done once and reused across reps.
 log ""
-log "--- ANNOVAR (convert once, then ${N_REPS} reps) ---"
+log "--- ANNOVAR (convert once, then ${N_REPS} reps, full pipeline) ---"
 ANNOVAR_INPUT="${OUT_DIR}/annovar_input.avinput"
 if [[ ! -f "${ANNOVAR_INPUT}" ]]; then
     log "  Converting VCF → avinput (~10 min for 28M variants) ..."
-    # Do NOT use -includeinfo: we only need 5-column avinput for gene annotation,
-    # and -includeinfo inflates the file 10× and may cause conversion errors.
     perl "${ANNOVAR_CONVERT_PL}" \
         -format vcf4 "${GIAB_MERGED}" \
         -outfile "${OUT_DIR}/annovar_input" \
         2>"${OUT_DIR}/annovar_convert.log"
 
-    # ANNOVAR may use a slightly different output filename — find it robustly
     if [[ ! -f "${ANNOVAR_INPUT}" ]]; then
         FOUND=$(ls "${OUT_DIR}"/annovar_input*.avinput "${OUT_DIR}"/annovar_input \
                 2>/dev/null | head -1 || echo "")
@@ -120,7 +157,6 @@ if [[ ! -f "${ANNOVAR_INPUT}" ]]; then
             log "  Located ANNOVAR input at: ${FOUND}"
             ANNOVAR_INPUT="${FOUND}"
         else
-            log "  ANNOVAR convert log (last 20 lines):" >&2
             tail -20 "${OUT_DIR}/annovar_convert.log" >&2
             die "ANNOVAR conversion produced no output — check ${OUT_DIR}/annovar_convert.log"
         fi
@@ -129,40 +165,137 @@ if [[ ! -f "${ANNOVAR_INPUT}" ]]; then
 fi
 
 for rep in $(seq 1 "${N_REPS}"); do
-    run_rep "ANNOVAR" "${rep}" \
-        perl "${ANNOVAR_PL}" \
-            -geneanno -buildver hg38 -dbtype refGene \
-            -outfile "${OUT_DIR}/annovar_out_rep${rep}" \
-            "${ANNOVAR_INPUT}" "${ANNOVAR_DB}"
+    run_rep "ANNOVAR" "${rep}" "${OUT_DIR}/annovar_out_rep${rep}.hg38_multianno.txt" \
+        perl "${ANNOVAR_TABLE_PL}" \
+            "${ANNOVAR_INPUT}" "${ANNOVAR_DB}" \
+            -buildver hg38 \
+            -out "${OUT_DIR}/annovar_out_rep${rep}" \
+            -remove \
+            -protocol refGene,avsnp151,gnomad411_exome,clinvar_20260606,dbnsfp47a \
+            -operation g,f,f,f,f \
+            -nastring . \
+            -otherinfo \
+            -thread "${THREADS}"
 done
 
 # ── Ensembl VEP ───────────────────────────────────────────────────────────────
+# Gene model: RefSeq (homo_sapiens_refseq cache) matches VarNova + ANNOVAR.
+#             Requires: bash benchmark/resolve_db_gaps.sh --skip-convert
+#             Falls back to Ensembl if RefSeq cache absent (logs a warning).
+# Filter DBs: gnomAD AF (--af_gnomade from cache) + ClinVar + dbNSFP via
+#             --custom using the VCFs built by resolve_db_gaps.sh.
 log ""
-log "--- Ensembl VEP (${N_REPS} reps) ---"
+log "--- VEP (${N_REPS} reps, RefSeq gene model + gnomAD + ClinVar + dbNSFP) ---"
+
+# Detect whether RefSeq cache is available; fall back to Ensembl if not
+if [[ -d "${VEP_CACHE}/${VEP_REFSEQ_SPECIES}" ]]; then
+    VEP_SPECIES_FLAGS="--species homo_sapiens --refseq"
+    log "  Using RefSeq cache (homo_sapiens_refseq)"
+else
+    VEP_SPECIES_FLAGS=""
+    log "  WARNING: RefSeq cache not found — using Ensembl (gene model mismatch)."
+    log "  Run: bash benchmark/resolve_db_gaps.sh --skip-convert  to fix."
+fi
+
+# Detect whether parity VCF DBs are available; use --custom only if present
+VEP_CUSTOM_FLAGS=""
+if [[ -f "${VCFDB_CLINVAR}" ]]; then
+    VEP_CUSTOM_FLAGS+=" --custom ${VCFDB_CLINVAR},ClinVar,vcf,exact,0,CLNSIG,CLNDN,CLNREVSTAT"
+else
+    log "  WARNING: ClinVar VCF not found — run resolve_db_gaps.sh to build."
+fi
+if [[ -f "${VCFDB_DBNSFP}" ]]; then
+    VEP_CUSTOM_FLAGS+=" --custom ${VCFDB_DBNSFP},dbNSFP,vcf,exact,0,SIFT_score,PP2_HDIV,REVEL,CADD_phred"
+else
+    log "  WARNING: dbNSFP VCF not found — run resolve_db_gaps.sh to build."
+fi
+
+# Use the conda-env VEP binary directly so timed_run's process-tree RAM monitor
+# measures VEP, not the conda run wrapper. PATH is set to the env's bin so
+# `#!/usr/bin/env perl` resolves to the conda Perl, which has all VEP modules
+# in its default @INC — no explicit PERL5LIB needed.
+VEP_ENV_BIN="${HOME}/anaconda3/envs/vep/bin"
+VEP_BIN="${VEP_ENV_BIN}/vep"
+require_file "${VEP_BIN}"
+
 for rep in $(seq 1 "${N_REPS}"); do
     rm -f "${OUT_DIR}/vep_rep${rep}.vcf"
-    run_rep "VEP" "${rep}" \
-        conda run -n vep vep \
+    run_rep "VEP" "${rep}" "${OUT_DIR}/vep_rep${rep}.vcf" \
+        env PATH="${VEP_ENV_BIN}:${PATH}" \
+        "${VEP_BIN}" \
             --input_file  "${GIAB_MERGED}" \
             --output_file "${OUT_DIR}/vep_rep${rep}.vcf" \
             --format vcf --vcf --offline \
             --fork "${THREADS}" \
             --cache --dir_cache "${VEP_CACHE}" \
             --assembly GRCh38 \
+            ${VEP_SPECIES_FLAGS} \
+            --af_gnomade \
+            --check_existing \
+            ${VEP_CUSTOM_FLAGS} \
             --no_stats --force_overwrite
 done
 
-# ── SnpEff ────────────────────────────────────────────────────────────────────
-# SnpEff writes annotated VCF to stdout; timed_run captures this to the log file.
-# Do NOT pass -o (that flag sets output format, not output path).
+# ── SnpEff + SnpSift ─────────────────────────────────────────────────────────
+# Gene model: GRCh38.mane.1.2.refseq (MANE select, RefSeq IDs) — matches
+#             VarNova + ANNOVAR RefSeq gene models after resolve_db_gaps.sh.
+#             Falls back to GRCh38.p14 if MANE RefSeq DB not yet downloaded.
+# Filter DBs: gnomAD v4.1.1 exome + ClinVar June 2026 via SnpSift annotate,
+#             using the VCFs built by resolve_db_gaps.sh.
+#             Falls back to gnomAD v2.1 VCF if parity VCFs not yet built.
 log ""
-log "--- SnpEff (${N_REPS} reps) ---"
+log "--- SnpEff + SnpSift (${N_REPS} reps) ---"
+require_file "${SNPEFF_JAR}"
+require_file "${SNPSIFT_JAR}"
+
+# Use the conda-env Java directly so timed_run's process-tree RAM monitor sees
+# the SnpEff JVM and SnpSift JVM grandchildren (traverses bash → java ×N).
+# JAVA_BIN must be defined before SNPSIFT_PIPELINE so it can be embedded in
+# the pipeline string — bare 'java' would not be in PATH inside bash -c.
+JAVA_BIN="${HOME}/anaconda3/envs/snpeff/bin/java"
+require_file "${JAVA_BIN}"
+
+# Detect SnpEff DB availability
+SNPEFF_DB_ACTIVE="${SNPEFF_DB}"
+SNPEFF_DATA_DIR="$(dirname "${SNPEFF_JAR}")/data"
+if [[ ! -d "${SNPEFF_DATA_DIR}/${SNPEFF_DB}" ]]; then
+    SNPEFF_DB_ACTIVE="GRCh38.p14"
+    log "  WARNING: ${SNPEFF_DB} not found — falling back to ${SNPEFF_DB_ACTIVE}."
+    log "  Run: bash benchmark/resolve_db_gaps.sh --skip-convert  to fix."
+fi
+log "  SnpEff DB: ${SNPEFF_DB_ACTIVE}"
+
+# Build SnpSift annotation pipeline string based on available VCFs
+SNPSIFT_PIPELINE=""
+if [[ -f "${VCFDB_GNOMAD411_EXOME}" ]]; then
+    SNPSIFT_PIPELINE+=" | ${JAVA_BIN} -Xmx16g -jar ${SNPSIFT_JAR} annotate -tabix ${VCFDB_GNOMAD411_EXOME} -"
+    log "  gnomAD: v4.1.1 exome VCF (${VCFDB_GNOMAD411_EXOME})"
+else
+    SNPSIFT_PIPELINE+=" | ${JAVA_BIN} -Xmx16g -jar ${SNPSIFT_JAR} annotate -tabix ${FILTER_GNOMAD_V2_VCF} -"
+    log "  WARNING: gnomAD v4.1.1 VCF not found — using v2.1 fallback."
+    log "  Run: bash benchmark/resolve_db_gaps.sh  to build v4.1.1 VCF."
+fi
+if [[ -f "${VCFDB_CLINVAR}" ]]; then
+    SNPSIFT_PIPELINE+=" | ${JAVA_BIN} -Xmx16g -jar ${SNPSIFT_JAR} annotate -tabix ${VCFDB_CLINVAR} -"
+    log "  ClinVar: June 2026 VCF (${VCFDB_CLINVAR})"
+else
+    log "  WARNING: ClinVar VCF not found — ClinVar lookup skipped for SnpSift."
+    log "  Run: bash benchmark/resolve_db_gaps.sh  to build."
+fi
+if [[ -f "${VCFDB_DBNSFP}" ]]; then
+    SNPSIFT_PIPELINE+=" | ${JAVA_BIN} -Xmx16g -jar ${SNPSIFT_JAR} annotate -tabix ${VCFDB_DBNSFP} -"
+    log "  dbNSFP: v4.7a VCF (${VCFDB_DBNSFP})"
+else
+    log "  WARNING: dbNSFP VCF not found — dbNSFP lookup skipped for SnpSift."
+fi
+
 for rep in $(seq 1 "${N_REPS}"); do
-    run_rep "SnpEff" "${rep}" \
-        conda run -n snpeff \
-            java -Xmx32g -jar "${SNPEFF_JAR}" \
-            ann "${SNPEFF_DB}" -noStats -noLog \
-            "${GIAB_MERGED}"
+    out_vcf="${OUT_DIR}/snpeff_rep${rep}.vcf"
+    rm -f "${out_vcf}"
+    run_rep "SnpEff" "${rep}" "${out_vcf}" \
+        bash -c \
+        "${JAVA_BIN} -Xmx32g -jar ${SNPEFF_JAR} ann ${SNPEFF_DB_ACTIVE} -noStats -noLog ${GIAB_MERGED} \
+        ${SNPSIFT_PIPELINE} > ${out_vcf}"
 done
 
 # ── Summarise: mean ± SD per tool ─────────────────────────────────────────────

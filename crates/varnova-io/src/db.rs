@@ -67,7 +67,7 @@ impl DbLookup {
         if path.extension().and_then(|e| e.to_str()) == Some("vnidx") {
             let bidx = BinaryIndex::open(path)
                 .with_context(|| format!("cannot open .vnidx: {}", path.display()))?;
-            let headers = bidx.headers.clone();
+            let headers = resolve_headers(bidx.headers.clone(), &name);
             return Ok(Self {
                 mmap: None,
                 backend: IndexBackend::SelfContained(bidx),
@@ -83,7 +83,7 @@ impl DbLookup {
             if vnidx2.exists() {
                 match BinaryIndex::open(&vnidx2) {
                     Ok(bidx) => {
-                        let headers = bidx.headers.clone();
+                        let headers = resolve_headers(bidx.headers.clone(), &name);
                         return Ok(Self {
                             mmap: None,
                             backend: IndexBackend::SelfContained(bidx),
@@ -101,7 +101,7 @@ impl DbLookup {
             .with_context(|| format!("cannot open DB: {}", path.display()))?;
         let mmap = unsafe { Mmap::map(&file) }
             .with_context(|| format!("cannot mmap DB: {}", path.display()))?;
-        let headers = parse_headers(&mmap);
+        let headers = resolve_headers(parse_headers(&mmap), &name);
 
         // ── 2. ANNOVAR .idx → HashMap (preferred when .idx is small) ────────────
         // Rule: if .idx < 200 MB → HashMap is faster (O(1) RAM, no disk I/O)
@@ -120,7 +120,10 @@ impl DbLookup {
         let vnidx1 = path.with_file_name(format!("{name}.vnidx"));
         if vnidx1.exists() {
             if let Ok(bidx) = BinaryIndex::open(&vnidx1) {
-                let hdrs = if bidx.headers.is_empty() { headers.clone() } else { bidx.headers.clone() };
+                let hdrs = resolve_headers(
+                    if bidx.headers.is_empty() { headers.clone() } else { bidx.headers.clone() },
+                    &name,
+                );
                 return Ok(Self { mmap: Some(mmap), backend: IndexBackend::IndexOnly(bidx), cache: std::sync::RwLock::new(None), bin_cache: std::sync::RwLock::new(None), headers: hdrs });
             }
         }
@@ -310,15 +313,12 @@ impl DbLookup {
     // 332 is 333× wasted work. Scan raw bytes first, parse only exact matches.
     fn lookup_inner(&self, chrom_bare: &str, pos: u32, bin: u32) -> Vec<DbRecord> {
         match &self.backend {
-            // ── Self-contained v2: scan raw bytes for exact pos, then parse ────
+            // ── Self-contained v2: scan_block with early exit, then parse ────
+            // lookup_raw calls scan_block which breaks as soon as pos > target,
+            // scanning ~half the bin on average instead of all records.
             IndexBackend::SelfContained(bidx) => {
-                let bin_used = if bin > 0 { bin } else {
-                    (pos / bidx.bin_size()) * bidx.bin_size()
-                };
-                // scan_block filters by pos in raw bytes BEFORE any String allocation
-                bidx.lookup_raw_bin(chrom_bare, bin_used)
+                bidx.lookup_raw(chrom_bare, pos)
                     .into_iter()
-                    .filter(|raw| quick_pos_static(raw).map_or(false, |p| p == pos))
                     .filter_map(DbRecord::parse)
                     .collect()
             }
@@ -384,6 +384,14 @@ impl DbLookup {
         results
     }
 
+    /// Release physical pages for a completed chromosome across all backends.
+    /// No-op for backends that don't hold mmap'd data per-chromosome.
+    pub fn evict_chrom(&self, chrom: &str) {
+        match &self.backend {
+            IndexBackend::SelfContained(bidx) => bidx.evict_chrom(chrom),
+            _ => {}
+        }
+    }
 }
 
 // ── header parser ─────────────────────────────────────────────────────────────
@@ -405,6 +413,28 @@ fn parse_headers(mmap: &Mmap) -> Vec<String> {
         }
     }
     Vec::new()
+}
+
+/// Infer column headers for known ANNOVAR filter DBs that ship without a
+/// `#`-prefixed header line (e.g. hg38_clinvar_*.txt).
+/// Returns an empty Vec for unrecognised files — callers fall back to col_N.
+fn infer_headers_from_name(name: &str) -> Vec<String> {
+    let lc = name.to_ascii_lowercase();
+    if lc.contains("clinvar") {
+        // hg38_clinvar_YYYYMMDD.txt: Chr Start End Ref Alt + 5 annotation cols
+        // Col 6 = ClinSig, 7 = disease, 8 = review status, 9 = allele ID, 10 = VCF INFO
+        return vec![
+            "Chr".into(), "Start".into(), "End".into(), "Ref".into(), "Alt".into(),
+            "CLNSIG".into(), "CLNDN".into(), "CLNREVSTAT".into(), "ALLELEID".into(), "INFO".into(),
+        ];
+    }
+    Vec::new()
+}
+
+/// Return `raw` if non-empty, otherwise try to infer headers from the file name.
+#[inline]
+fn resolve_headers(raw: Vec<String>, name: &str) -> Vec<String> {
+    if raw.is_empty() { infer_headers_from_name(name) } else { raw }
 }
 
 // ── .idx loader ───────────────────────────────────────────────────────────────
