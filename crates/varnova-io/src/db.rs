@@ -384,6 +384,14 @@ impl DbLookup {
         results
     }
 
+    /// Disable OS readahead on the data section — call once after open() for
+    /// small inputs (< ~1M variants) to prevent 50 GB readahead cascade.
+    pub fn hint_random_access(&self) {
+        if let IndexBackend::SelfContained(bidx) = &self.backend {
+            bidx.hint_random_access();
+        }
+    }
+
     /// Release physical pages for a completed chromosome across all backends.
     /// No-op for backends that don't hold mmap'd data per-chromosome.
     pub fn evict_chrom(&self, chrom: &str) {

@@ -286,6 +286,20 @@ impl BinaryIndex {
         vec![]
     }
 
+    /// Tell the kernel not to readahead the data section.
+    /// Call once after open() when input is small (< ~1M variants).
+    /// On small inputs the default readahead cascades the entire DB into page
+    /// cache (50 GB for 89K variants) even though only a few hundred MB of data
+    /// pages are actually needed. MADV_RANDOM disables readahead so only the
+    /// accessed pages are loaded — RAM drops to ~3–4 GB with no speed penalty
+    /// because the fault count is small (≈360K for 89K variants vs 186M for 28M).
+    pub fn hint_random_access(&self) {
+        if self.version != IdxVersion::V2 { return; }
+        let data_len = self.mmap.len().saturating_sub(self.data_section_start);
+        if data_len == 0 { return; }
+        let _ = self.mmap.advise_range(Advice::Random, self.data_section_start, data_len);
+    }
+
     /// Release the physical pages for a finished chromosome back to the OS.
     /// Safe for file-backed mmap: kernel re-reads from disk if needed,
     /// but we process chromosomes in order so these pages are never touched again.

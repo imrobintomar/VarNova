@@ -1,0 +1,45 @@
+{
+  "benchmark": "performance",
+  "dataset": "GIAB_all7_merged",
+  "n_variants": 27998867,
+  "threads": 24,
+  "timestamp_utc": "2026-07-13T11:12:09.263006+00:00",
+  "hostname": "drprabudh",
+  "system": {
+    "os": "Linux-6.8.0-124-generic-x86_64-with-glibc2.35",
+    "kernel": "6.8.0-124-generic",
+    "cpu_model": "Intel(R) Xeon(R) w7-2495X",
+    "cpu_cores": 48,
+    "ram_gb": 62.0,
+    "python_version": "3.13.13"
+  },
+  "software_versions": {
+    "varnova": "varnova 1.0.0",
+    "varnova_note": "Released as v1.0.0 (benchmarked at commit 199075bc on main branch; version label was 0.3.0 during development — no annotation logic changed at release)",
+    "annovar": "ANNOVAR 2025-03-02",
+    "vep": "Ensembl VEP 115.2",
+    "vep_cache": "homo_sapiens_refseq 115",
+    "snpeff": "SnpEff 5.2 (2023-09-29)",
+    "snpeff_db": "GRCh38.mane.1.2.refseq",
+    "rust": "rustc 1.96.0 (ac68faa20 2026-05-25)",
+    "perl": "v5.32.1",
+    "java": "OpenJDK (snpeff env)"
+  },
+  "databases": {
+    "gene_models": "NCBI RefSeq hg38_refGene.txt",
+    "gnomad": "gnomAD v4.1.1 exome",
+    "clinvar": "ClinVar June 2026 (20260606)",
+    "dbnsfp": "dbNSFP v4.7a"
+  },
+  "git": {
+    "commit": "199075bc4912d60d5388fd0d5f12b193c5a532bf",
+    "branch": "main",
+    "dirty": true,
+    "dirty_note": "Untracked files present (benchmark outputs, playwright scripts); no changes to annotation source code"
+  },
+  "paths": {
+    "repo_root": "/media/drprabudh/m3/varnova",
+    "annovar_dir": "/media/drprabudh/m1/annovar2025/annovar"
+  },
+  "annovar_timing_note": "ANNOVAR rep 1 wall time (2865.090s) includes mandatory VCF-to-avinput conversion (211.566s). Reps 2 and 3 are annotation-only (2642.765s, 2638.232s). All three replicates are reported; mean includes conversion in rep 1."
+}

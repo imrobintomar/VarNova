@@ -100,7 +100,8 @@ GIAB_VCF[HG006]="${GIAB_HG006}"
 GIAB_VCF[HG007]="${GIAB_HG007}"
 
 # Merged GIAB VCF (all 7 samples concatenated, created by prepare_datasets.sh)
-GIAB_MERGED="${GIAB_DIR}/GIAB_all7_merged.vcf"
+# Override via env: GIAB_MERGED=/path/to/smoke.vcf bash run_performance.sh
+GIAB_MERGED="${GIAB_MERGED:-${GIAB_DIR}/GIAB_all7_merged.vcf}"
 
 # Scalability subsets (created by scalability/prepare_datasets.sh)
 SCALE_DIR="${REPO_ROOT}/testVCF/giab_scale"
@@ -113,7 +114,8 @@ CLINVAR_VCF="${REPO_ROOT}/testVCF/clinvar_gold/clinvar_gold.vcf"
 CLINVAR_TRUTH="${REPO_ROOT}/testVCF/clinvar_gold/clinvar_gold_truth.tsv"
 
 # ── Number of independent benchmark replicates ────────────────────────────────
-N_REPS=3
+# Override via env: N_REPS=1 bash run_performance.sh
+N_REPS="${N_REPS:-3}"
 
 # ── Python helper scripts ─────────────────────────────────────────────────────
 COLLECT_METADATA_PY="${REPO_ROOT}/benchmark/metadata/collect_metadata.py"

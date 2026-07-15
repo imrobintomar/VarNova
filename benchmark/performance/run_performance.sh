@@ -139,16 +139,25 @@ done
 
 # ── ANNOVAR ───────────────────────────────────────────────────────────────────
 # Full pipeline via table_annovar.pl: refGene + avsnp151 + gnomad411_exome + clinvar + dbnsfp
-# Conversion from VCF to avinput is done once and reused across reps.
+#
+# Timing methodology: convert2annovar.pl is a mandatory pre-processing step that
+# every ANNOVAR user must run. Its wall time is measured once and added to rep 1
+# so the reported wall time reflects the true end-to-end ANNOVAR pipeline cost.
+# Reps 2+ time annotation only (convert output is reused), giving a fair upper
+# bound when reporting mean ± SD for the annotation stage alone.
 log ""
-log "--- ANNOVAR (convert once, then ${N_REPS} reps, full pipeline) ---"
+log "--- ANNOVAR (convert + ${N_REPS} annotation reps, full pipeline) ---"
 ANNOVAR_INPUT="${OUT_DIR}/annovar_input.avinput"
+ANNOVAR_CONVERT_SEC=0
 if [[ ! -f "${ANNOVAR_INPUT}" ]]; then
-    log "  Converting VCF → avinput (~10 min for 28M variants) ..."
+    log "  Converting VCF → avinput ..."
+    _t0_conv=$(date +%s%3N)
     perl "${ANNOVAR_CONVERT_PL}" \
         -format vcf4 "${GIAB_MERGED}" \
         -outfile "${OUT_DIR}/annovar_input" \
         2>"${OUT_DIR}/annovar_convert.log"
+    _t1_conv=$(date +%s%3N)
+    ANNOVAR_CONVERT_SEC=$(awk "BEGIN{printf \"%.3f\", $((${_t1_conv}-${_t0_conv}))/1000}")
 
     if [[ ! -f "${ANNOVAR_INPUT}" ]]; then
         FOUND=$(ls "${OUT_DIR}"/annovar_input*.avinput "${OUT_DIR}"/annovar_input \
@@ -162,20 +171,43 @@ if [[ ! -f "${ANNOVAR_INPUT}" ]]; then
         fi
     fi
     log "  ANNOVAR input: ${ANNOVAR_INPUT} ($(wc -l < "${ANNOVAR_INPUT}") lines)"
+    log "  Conversion wall time: ${ANNOVAR_CONVERT_SEC}s (included in rep 1 total)"
 fi
 
 for rep in $(seq 1 "${N_REPS}"); do
-    run_rep "ANNOVAR" "${rep}" "${OUT_DIR}/annovar_out_rep${rep}.hg38_multianno.txt" \
-        perl "${ANNOVAR_TABLE_PL}" \
-            "${ANNOVAR_INPUT}" "${ANNOVAR_DB}" \
-            -buildver hg38 \
-            -out "${OUT_DIR}/annovar_out_rep${rep}" \
-            -remove \
-            -protocol refGene,avsnp151,gnomad411_exome,clinvar_20260606,dbnsfp47a \
-            -operation g,f,f,f,f \
-            -nastring . \
-            -otherinfo \
-            -thread "${THREADS}"
+    _ann_out="${OUT_DIR}/annovar_out_rep${rep}.hg38_multianno.txt"
+    # Capture annotation-only wall/cpu/ram
+    read -r ann_wall ann_cpu ann_ram < <(
+        log "  [ANNOVAR] replicate ${rep}/${N_REPS} (annotation) ..."
+        _log="${OUT_DIR}/ANNOVAR_rep${rep}.log"
+        timed_run "${_log}" \
+            perl "${ANNOVAR_TABLE_PL}" \
+                "${ANNOVAR_INPUT}" "${ANNOVAR_DB}" \
+                -buildver hg38 \
+                -out "${OUT_DIR}/annovar_out_rep${rep}" \
+                -remove \
+                -protocol refGene,avsnp151,gnomad411_exome,clinvar_20260606,dbnsfp47a \
+                -operation g,f,f,f,f \
+                -nastring . \
+                -otherinfo \
+                -thread "${THREADS}"
+    )
+
+    if [[ -n "${_ann_out}" && ( ! -f "${_ann_out}" || ! -s "${_ann_out}" ) ]]; then
+        log "  ERROR: [ANNOVAR] rep ${rep} produced no output. Check ${OUT_DIR}/ANNOVAR_rep${rep}.log"
+        continue
+    fi
+
+    # Rep 1: add conversion time to wall and report total pipeline cost
+    local_wall="${ann_wall}"
+    if [[ "${rep}" -eq 1 && "${ANNOVAR_CONVERT_SEC}" != "0" ]]; then
+        local_wall=$(awk "BEGIN{printf \"%.3f\", ${ann_wall}+${ANNOVAR_CONVERT_SEC}}")
+        log "  [ANNOVAR] rep 1 total (convert + annotate): wall=${local_wall}s  (annotate=${ann_wall}s + convert=${ANNOVAR_CONVERT_SEC}s)"
+    fi
+
+    local_vps=$(awk "BEGIN{printf \"%.0f\", ${N_VARIANTS}/(${local_wall}+0.001)}")
+    echo -e "ANNOVAR\t${rep}\t${N_VARIANTS}\t${local_wall}\t${ann_cpu}\t${ann_ram}\t${local_vps}" >> "${RAW_TSV}"
+    log "    wall=${local_wall}s  RAM=${ann_ram}MB  var/s=${local_vps}"
 done
 
 # ── Ensembl VEP ───────────────────────────────────────────────────────────────
@@ -230,6 +262,7 @@ for rep in $(seq 1 "${N_REPS}"); do
             --cache --dir_cache "${VEP_CACHE}" \
             --assembly GRCh38 \
             ${VEP_SPECIES_FLAGS} \
+            --use_given_ref \
             --af_gnomade \
             --check_existing \
             ${VEP_CUSTOM_FLAGS} \

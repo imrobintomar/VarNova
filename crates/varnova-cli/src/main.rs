@@ -585,6 +585,15 @@ struct TableArgs {
     /// Prepare: python3 scripts/prepare_mitomap_freq.py humandb/marker_finder.xlsx
     #[arg(long = "mitomap-freq-db", value_name = "TSV")]
     mitomap_freq_db: Option<PathBuf>,
+
+    /// Memory usage mode.
+    /// normal (default): keep all database pages resident — maximum throughput.
+    /// low: release each chromosome's mmap pages after it is fully annotated.
+    ///      Reduces peak RSS from ~56 GB to ~2–4 GB on a cold start. Use on
+    ///      machines with <16 GB RAM. Throughput is I/O-bound (~14k var/s cold).
+    #[arg(long = "memory-mode", value_name = "MODE", default_value = "normal",
+          value_parser = ["normal", "low"])]
+    memory_mode: String,
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────────
@@ -979,6 +988,25 @@ fn run_table(args: TableArgs) -> Result<()> {
         })
         .collect::<Result<_>>()?;
 
+    // For small VCF inputs the default OS readahead cascades the entire DB
+    // into page cache (50 GB for 89K variants) even though only a few hundred
+    // MB of data pages are actually needed. Disabling readahead (MADV_RANDOM)
+    // on the data section caps RAM at ~3–4 GB with no speed penalty for small
+    // inputs (≈360K page faults vs 186M for 28M variants where this is skipped).
+    // Threshold: 200 MB VCF ≈ 1M variants.
+    {
+        let vcf_bytes = std::fs::metadata(&args.inputs[0])
+            .map(|m| m.len())
+            .unwrap_or(u64::MAX);
+        if vcf_bytes < 200 * 1024 * 1024 {
+            log::debug!("small input ({} MB) — disabling DB readahead to cap RAM",
+                vcf_bytes / 1_048_576);
+            for db in &dbs {
+                db.hint_random_access();
+            }
+        }
+    }
+
     // ── resolve column specs per DB ──────────────────────────────────────────
     // col_specs[i] = Vec<(col_name, source_idx)>
     // Default when --db-columns is omitted: ALL columns from the DB (score + all extra)
@@ -1250,6 +1278,7 @@ fn run_table(args: TableArgs) -> Result<()> {
         // indexed (order-preserving) collect, not first-come-first-served.
         const BATCH_SIZE: usize = 50_000;
         let mut batch: Vec<varnova_core::types::Variant> = Vec::with_capacity(BATCH_SIZE);
+        let low_memory = args.memory_mode == "low";
         let mut last_chrom = String::new();
         loop {
             batch.clear();
@@ -1264,17 +1293,17 @@ fn run_table(args: TableArgs) -> Result<()> {
             }
             let batch_len = batch.len();
 
-            // Chromosome eviction: when we start a new chromosome, the previous
-            // one is fully annotated — release its mmap pages across all filter DBs.
-            // MADV_DONTNEED on file-backed mmap is safe: pages re-read from NVMe
-            // if ever needed again (they won't be — VCF is sorted by chrom).
-            // Typical RSS saving: ~2–4 GB per evicted chromosome.
-            let batch_first_chrom = batch[0].chrom.as_str();
-            if !last_chrom.is_empty() && batch_first_chrom != last_chrom.as_str() {
-                for db in &dbs {
-                    db.evict_chrom(&last_chrom);
+            // --memory-mode=low: release completed chromosome pages from all filter DBs.
+            // Keeps peak RSS at ~2-4 GB (cold start) instead of ~56 GB.
+            // Default (normal) keeps pages warm for maximum throughput.
+            if low_memory {
+                let batch_first_chrom = batch[0].chrom.as_str();
+                if !last_chrom.is_empty() && batch_first_chrom != last_chrom.as_str() {
+                    for db in &dbs {
+                        db.evict_chrom(&last_chrom);
+                    }
+                    log::debug!("evicted chrom {} pages from {} filter DBs", last_chrom, dbs.len());
                 }
-                log::debug!("evicted chrom {} pages from {} filter DBs", last_chrom, dbs.len());
             }
 
             // Dispatch: each variant goes to SNV, SV, or MT engine based on class.

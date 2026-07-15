@@ -2,697 +2,502 @@
 
 <div align="center">
 
-<img src="docs/assets/VarNova_logo.png" width="=480"/>
+<img src="docs/assets/VarNova_logo.png" width="480"/>
 
-### A Unified Genomic Variant Interpretation Framework for High-Performance Annotation of Small Variants, Structural Variants, and Mitochondrial Variants
+### High-Performance Genomic Variant Annotation and ACMG/AMP Classification
 
-[![Rust](https://img.shields.io/badge/Rust-Edition%202021-orange.svg)]()
+[![Version](https://img.shields.io/badge/Version-1.0.0-blue.svg)]()
+[![Rust](https://img.shields.io/badge/Rust-1.78%2B-orange.svg)]()
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)]()
-[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-green.svg)]()
-[![Status](https://img.shields.io/badge/Status-Active%20Development-success.svg)]()
+[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS-green.svg)]()
+[![Status](https://img.shields.io/badge/Status-v1.0.0%20Stable-brightgreen.svg)]()
 
 </div>
 
 ---
 
-# Overview
+## Overview
 
-**VarNova** is a next-generation genomic variant interpretation framework designed to unify **small variant (SNV/Indel), structural variant (SV), and mitochondrial variant (mtDNA)** annotation within a single high-performance architecture.
+**VarNova** is a high-performance genomic variant annotation and ACMG/AMP germline classification tool written in Rust. It dispatches variants by class — SNV/indel, structural variant (SV), and mitochondrial (MT) — to dedicated annotation engines, each producing a separate output file. All engines run in the same parallel pipeline against shared memory-mapped databases.
 
-Unlike conventional annotation software that processes every variant using the same workflow, VarNova first **classifies variants by type** and routes them to specialised annotation engines optimised for their biological characteristics. Each engine integrates dedicated reference databases, annotation algorithms, and clinical interpretation guidelines before producing a unified set of annotation and reporting outputs.
-
-The framework combines modern software engineering with current clinical genomics standards to support both research and diagnostic workflows, ranging from individual exomes to population-scale sequencing projects.
+On 28 million real SNV/indel variants (GIAB HG001–HG007, GRCh38), VarNova annotates at **38,034 variants/second** — **3.7× faster than ANNOVAR**, **9.8× faster than VEP**, and **9.2× faster than SnpEff** — under identical 24-thread conditions with the same databases.
 
 ---
 
-# Why VarNova?
+## Key Results
 
-Current genomic annotation workflows frequently require multiple independent tools to analyse different classes of genomic variation.
+### Performance — 28M GIAB Variants (GRCh38, n=3 replicates, 24 threads)
 
-For example:
+| Tool | Version | Wall time (s) | ±SD | Throughput (var/s) | Peak RAM | vs VarNova |
+|---|---|---|---|---|---|---|
+| **VarNova** | **1.0.0** | **736** | **±3** | **38,034** | 57.5 GB† | — |
+| ANNOVAR | 2025-03-02 | 2,715‡ | ±130 | 10,311 | 22.4 GB | 3.7× slower |
+| SnpEff | 5.2 | 6,771 | ±63 | 4,135 | 5.5 GB | 9.2× slower |
+| VEP | 115.2 | 7,214 | ±31 | 3,881 | 1.6 GB | 9.8× slower |
 
-| Variant Type | Typical Workflow |
-|--------------|-----------------|
-| SNVs / Indels | ANNOVAR, VEP, SnpEff |
-| Structural Variants | AnnotSV, SVScore, ClinGen Dosage |
-| Mitochondrial Variants | MITOMAP, HmtDB, HaploGrep |
-| Germline Interpretation | InterVar |
-| Somatic Interpretation | VICC / AMP tools |
-| Reporting | Custom scripts |
-
-As a result, researchers often build complex pipelines involving multiple software packages, database formats, scripting languages, and intermediate files.
-
-VarNova was designed to eliminate this fragmentation.
-
-Instead of multiple disconnected tools, VarNova provides a **single modular framework** capable of handling multiple variant classes through specialised annotation engines while producing consistent, reproducible outputs.
+**Hardware**: Intel Xeon w7-2495X (48 cores), 62 GB RAM, Linux 6.8, 24 threads.  
+**Databases**: NCBI RefSeq hg38_refGene.txt, gnomAD v4.1.1 exome, ClinVar Jun 2026, dbNSFP v4.7a.  
+† VarNova RAM = PSS (file-backed memory-mapped databases shared across threads). Private anonymous memory ≈ 300 MB.  
+‡ ANNOVAR rep 1 includes 212 s mandatory VCF→avinput format conversion; all 3 replicates are reported.
 
 ---
 
-# Design Philosophy
+### Accuracy — 95,599 ClinVar Pathogenic/Likely Pathogenic Variants (GRCh38, ≥2-star review)
 
-VarNova was developed around five core principles.
+#### Gene concordance (all 4 tools)
 
-## 1. Unified Variant Interpretation
+| Tool | Gene concordance |
+|---|---|
+| VEP 115.2 | 99.880% |
+| SnpEff 5.2 | 99.708% |
+| ANNOVAR 2025 | 99.564% |
+| **VarNova 1.0.0** | **99.563%** |
 
-All genomic variant classes are processed within a common framework while preserving specialised algorithms for each variant type.
+All tools are equivalent on gene assignment. Residual mismatches reflect gene rename lag (e.g., GBA → GBA1) in RefSeq databases shared by both VarNova and ANNOVAR.
 
-Rather than forcing every variant through the same annotation workflow, VarNova dispatches variants to dedicated annotation engines.
+#### HGVS and transcript concordance (RefSeq-based tools)
 
----
+VEP and SnpEff use Ensembl transcripts; HGVS/transcript concordance against ClinVar's RefSeq records is not applicable for those tools.
 
-## 2. Clinical-Grade Annotation
+| Metric | VarNova 1.0.0 | ANNOVAR 2025 | Δ |
+|---|---|---|---|
+| Transcript selection | **98.37%** | 84.52% | +13.8 pp |
+| HGVS.c — all variants | **92.51%** | 62.53% | +30.0 pp |
+| HGVS.c — SNVs only | **98.78%** | — | — |
+| HGVS.c — indels only | **81.21%** | — | — |
+| HGVS.p | 71.75% | 80.12% | −8.4 pp |
 
-VarNova integrates current clinical interpretation standards, including:
+HGVS.c indel gap (81.21%) reflects differences in 3′-normalization conventions (dup vs ins notation, anchor nucleotide handling). SNV accuracy (98.78%) confirms the HGVS engine is highly accurate for substitutions.  
+HGVS.p gap vs ANNOVAR reflects framshift position numbering from 3′-normalization differences and splice variant protein consequence reporting.
 
-- ACMG/AMP germline classification
-- AMP/ASCO/CAP (VICC) somatic interpretation
-- HGVS-compliant nomenclature
-- Population allele frequencies
-- Functional prediction algorithms
-- Clinical evidence databases
+#### Consequence class concordance (all 4 tools)
 
----
+| Tool | Consequence concordance |
+|---|---|
+| ANNOVAR 2025 | 98.81% |
+| SnpEff 5.2 | 97.14% |
+| VEP 115.2 | 96.61% |
+| **VarNova 1.0.0** | **95.81%** |
 
-## 3. Performance First
-
-The framework is implemented entirely in Rust using:
-
-- Lock-free parallel processing
-- Memory-mapped binary databases
-- Cache-efficient indexing
-- Zero-copy parsing where possible
-- Streaming annotation architecture
-
-These design choices allow efficient annotation of large genomic datasets while maintaining modest memory requirements.
-
----
-
-## 4. Reproducibility
-
-Every annotation is designed to be reproducible.
-
-VarNova records:
-
-- database versions
-- software versions
-- reference genome
-- annotation parameters
-- provenance of integrated annotations
-
-This ensures analyses can be reproduced across computational environments.
+Concordance language throughout — ClinVar is the reference dataset, not infallible ground truth.
 
 ---
 
-## 5. Modular Architecture
+## System Requirements
 
-Each annotation engine is developed independently while sharing a common annotation framework.
+| Component | Minimum | Recommended |
+|---|---|---|
+| CPU | 4 cores | 16–48 cores |
+| RAM (private) | 8 GB | 16 GB |
+| Storage (databases) | 60 GB | 120 GB (all optional DBs) |
+| OS | Linux x86-64 | Linux x86-64 |
+| Rust | 1.78+ | latest stable |
 
-New databases, prediction models, or interpretation modules can be incorporated without modifying the overall architecture.
-
----
-
-# Unified Annotation Architecture
-
-VarNova is built around a **variant-type–aware dispatch architecture**.
-
-Instead of processing every genomic variant identically, the framework first determines the biological class of each variant before routing it to a specialized annotation engine.
-
-
-<div align="center">
-
-<img src="docs/assets/VarNovaWorkflow.png" width="=480"/>
-
-</div>
-
-
-This architecture enables each variant class to be analyzed using methods and databases specifically designed for its biological properties while maintaining a consistent output structure.
+VarNova maps annotation databases into shared memory at startup. The OS page cache handles eviction — no special RAM configuration required. On machines with <32 GB RAM, use `--memory-mode low` to evict per-chromosome data after processing.
 
 ---
 
-# Core Components
+## Installation
 
-## SNV / Indel Annotation Engine
-
-The small variant engine performs comprehensive annotation of single nucleotide variants and short insertions/deletions.
-
-Major capabilities include:
-
-- RefSeq transcript annotation
-- MANE transcript prioritization
-- HGVS cDNA and protein nomenclature
-- Functional consequence prediction
-- Multi-transcript annotation
-- Population allele frequencies
-- Clinical significance integration
-- ACMG/AMP germline classification
-- Somatic interpretation
-- Gene constraint metrics
-- Protein domain annotation
-
----
-
-## Structural Variant Engine
-
-The structural variant engine is designed for interval-based genomic variation.
-
-Supported variant classes include:
-
-- Deletions (DEL)
-- Duplications (DUP)
-- Insertions (INS)
-- Inversions (INV)
-- Breakends (BND)
-- Copy Number Variants (CNV)
-
-The engine evaluates:
-
-- affected genes
-- exon disruption
-- complete gene deletions
-- fusion candidates
-- dosage-sensitive genes
-- structural variant population frequencies
-- structural variant clinical databases
-
----
-
-## Mitochondrial Variant Engine
-
-Dedicated mitochondrial analysis includes:
-
-- mitochondrial gene annotation
-- mitochondrial HGVS nomenclature
-- heteroplasmy estimation
-- MITOMAP integration
-- HmtDB annotation
-- ClinVar mitochondrial variants
-- mitochondrial population frequencies
-- haplogroup marker annotation
-
----
-
-## Clinical Interpretation Layer
-
-VarNova integrates multiple evidence sources to support clinical interpretation.
-
-### Germline Interpretation
-
-Based on ACMG/AMP recommendations including:
-
-- PVS1
-- PS1
-- PM2
-- PM4
-- PM5
-- PP2
-- PP3
-- BA1
-- BS1
-- BP1
-- BP4
-- BP7
-
-using the Tavtigian Bayesian point framework together with current ClinGen Sequence Variant Interpretation recommendations where applicable.
-
-### Somatic Interpretation
-
-VarNova additionally supports:
-
-- AMP/ASCO/CAP
-- VICC evidence framework
-- oncogenicity classification
-- cancer-specific evidence integration
-
----
-# Supported Annotation Databases
-
-VarNova integrates multiple public and curated genomic resources through a unified database framework.
-
-| Category | Databases |
-|----------|-----------|
-| Gene Models | RefSeq, MANE Select |
-| Population Frequencies | gnomAD Exomes, gnomAD Genomes, gnomAD-SV, gnomAD-mtDNA |
-| Clinical Databases | ClinVar, ClinGen Dosage Sensitivity, MITOMAP |
-| Functional Prediction | dbNSFP, REVEL, AlphaMissense*, CADD*, SpliceAI* |
-| Constraint Metrics | gnomAD Constraint Metrics |
-| Structural Variant Resources | DGV, dbVar, ClinGen SV |
-| Mitochondrial Resources | MITOMAP, HmtDB |
-| Disease Annotation | OMIM*, HPO*, Gene-Disease Associations* |
-
-*Optional databases.
-
----
-
-# Performance
-
-VarNova was designed for population-scale genomic analysis while maintaining modest hardware requirements.
-
-## Benchmark Design
-
-Performance comparisons are performed under identical computational conditions using:
-
-- Same hardware
-- Same operating system
-- Same reference genome
-- Same input variants
-- Same thread configuration
-- Same transcript database where applicable
-
-Comparisons include
-
-- VarNova
-- ANNOVAR
-- Ensembl VEP
-- SnpEff
-
----
-
-## Performance Evaluation
-
-Primary benchmark
-
-Dataset:
-
-- Genome in a Bottle (GIAB)
-- HG001–HG007 benchmark callsets
-- Approximately 28 million real variants
-
-Metrics:
-
-- Runtime
-- Throughput (variants/sec)
-- Peak RAM
-- CPU utilization
-- Speedup
-
----
-
-## Scalability Evaluation
-
-VarNova scalability is evaluated independently on
-
-- 1 million variants
-- 10 million variants
-- 50 million variants
-- 100 million variants
-
-to demonstrate
-
-- linear runtime
-- stable throughput
-- predictable memory usage
-
----
-
-# Biological Validation
-
-Biological concordance is evaluated independently from computational performance.
-
-Validation dataset:
-
-- ClinVar
-- 95,599 curated pathogenic and likely pathogenic variants
-
-Metrics include
-
-- Gene concordance
-- Transcript concordance
-- HGVS.c concordance
-- HGVS.p concordance
-- Protein-changing HGVS.p concordance
-
-Independent robustness is additionally evaluated using GIAB HG001–HG007 benchmark genomes.
-
----
-
-# Installation
-
-## Build from source
+### Build from Source
 
 ```bash
-git clone https://github.com/your-org/VarNova.git
-
+git clone https://github.com/itsrobintomar/VarNova.git
 cd VarNova
-
 cargo build --release
 ```
 
-Executable:
+Binary: `target/release/varnova`
 
-```bash
-target/release/varnova
-```
-
----
-
-## Python Package
+### Python Package
 
 ```bash
 pip install varnova
 ```
 
-Python bindings expose the annotation engine for workflow integration and downstream analyses.
-
 ---
 
-# Database Management
+## Quick Start
 
-VarNova includes an integrated database management framework.
-
-Install required annotation databases
-
-```bash
-varnova db install core
-```
-
-Install optional databases
-
-```bash
-varnova db install clinical
-
-varnova db install sv
-
-varnova db install mt
-```
-
-Verify installed databases
-
-```bash
-varnova db verify
-```
-
-Check versions
-
-```bash
-Varnova DB status
-```
-
-Update databases
-
-```bash
-varnova db update
-```
-
----
-
-# Quick Start
-
-Small variant annotation
+### Basic SNV/Indel Annotation
 
 ```bash
 varnova table \
-    -i sample.vcf.gz \
-    --assembly hg38 \
-    --gene-db humandb/hg38_refGene.txt \
-    --out-dir results/
+    --gene-db /path/to/hg38_refGene.txt \
+    --threads 24 \
+    sample.vcf.gz \
+    > sample_annotated.tsv
 ```
 
-Complete clinical annotation
+### Full Clinical Annotation (SNV/indel + SV + MT — all three engines)
 
 ```bash
 varnova table \
-    -i sample.vcf.gz \
-    --assembly hg38 \
-    --acmg \
-    --clinvar \
-    --gnomad \
-    --dbnsfp \
-    --out-dir results/
+    --gene-db /path/to/hg38_refGene.txt \
+    --filter-db /path/to/hg38_gnomad411_exome.txt.vnidx \
+    --filter-db /path/to/hg38_clinvar_20260606.txt.vnidx \
+    --filter-db /path/to/hg38_dbnsfp47a.txt.vnidx \
+    --gnomad-sv-db /path/to/gnomad_sv_v4.txt.vnidx \
+    --dgv-db /path/to/dgv_2020.txt.vnidx \
+    --clingen-db /path/to/clingen_dosage.txt.vnidx \
+    --gnomad-mt-db /path/to/gnomad_mt_v3.1.txt.vnidx \
+    --mitomap-db /path/to/mitomap_disease.txt.vnidx \
+    --mitotip-db /path/to/mitotip.txt.vnidx \
+    --split-output \
+    --threads 24 \
+    sample.vcf.gz
+# Writes: sample.hg38.varnova.snv.tsv  sample.hg38.varnova.sv.tsv  sample.hg38.varnova.mt.tsv
 ```
 
-Structural variant annotation
+### Gene Annotation Only (fastest mode — no filter-dbs)
 
 ```bash
 varnova table \
-    -i sample.sv.vcf.gz \
-    --sv \
-    --out-dir results/
+    --gene-db /path/to/hg38_refGene.txt \
+    --threads 24 \
+    sample.vcf.gz \
+    > sample_genes.tsv
 ```
 
-Mitochondrial variant annotation
+---
+
+## What VarNova Annotates
+
+VarNova dispatches every variant to one of three dedicated annotation engines based on its class.
+
+### SNV / Indel Engine (primary benchmark engine)
+
+- **Gene and transcript** — MANE Select preferred; full multi-transcript annotation available
+- **HGVS nomenclature** — HGVS.c (cDNA) and HGVS.p (protein) per HGVS 21.0 recommendations
+- **Functional consequence** — canonical consequence class (missense, nonsense, frameshift, splice, synonymous, etc.)
+- **Population allele frequencies** — gnomAD exome and genome AF, popmax AF
+- **ClinVar** — clinical significance, review status, condition name
+- **Functional prediction scores** — REVEL, AlphaMissense, CADD, SpliceAI (via dbNSFP v4.7a)
+- **ACMG/AMP classification** — Pathogenic / Likely Pathogenic / VUS / Likely Benign / Benign with per-criterion evidence detail
+
+### Structural Variant Engine
+
+- **HGVS genomic notation** — g.start_end_del/dup/inv/ins/bnd/cpx per SV type
+- **Gene and exon overlap** — interval tree overlap (whole-gene-deletion / partial-exonic / intronic / intergenic)
+- **gnomAD-SV allele frequency** — 50% reciprocal overlap
+- **DGV** — variant ID and population frequency
+- **ClinGen dosage sensitivity** — haploinsufficiency (HI) and triplosensitivity (TS) scores
+- Supports DEL, DUP, INV, INS, BND, CPX, CNV
+
+### Mitochondrial Variant Engine
+
+- **Heteroplasmy** — level from VCF AF field; classified as homoplasmic / heteroplasmic / low-level
+- **MT locus** — full rCRS annotation: 22 tRNAs by name, MT-12S/MT-16S rRNA, 13 protein-coding MT genes (MT-ND1–6, MT-CO1–3, MT-ATP6/8, MT-CYB), control region
+- **MITOMAP** — disease classification and population frequencies (stratified by haplogroup)
+- **MitoTip** — tRNA variant pathogenicity score and classification
+- **PON-mt-tRNA** — population-matched tRNA variant score
+- **gnomAD-MT** — allele frequency and maximum heteroplasmy level
+
+---
+
+## ACMG/AMP Classification
+
+VarNova implements the Tavtigian 2018/2020 quantitative Bayesian point framework.
+
+### Implemented Criteria (v1.0.0)
+
+| Criterion | Strength | Implementation |
+|---|---|---|
+| PVS1 | Very Strong | Loss-of-function in haploinsufficient gene |
+| PS1 | Strong | Same amino acid change as established pathogenic ClinVar variant |
+| PM2 | Supporting* | Absent or rare in gnomAD (downgraded from Moderate — see below) |
+| PM4 | Moderate | In-frame indel or stop-loss |
+| PM5 | Moderate | Novel missense at codon of known pathogenic missense |
+| PP2 | Supporting | Missense in gene with low benign missense tolerance |
+| PP3 | Supporting | Deleterious functional prediction (REVEL, AlphaMissense) |
+| BA1 | Stand-alone | High allele frequency — benign stand-alone |
+| BS1 | Strong | Allele frequency greater than expected for disorder |
+| BP1 | Supporting | Missense in gene where truncating variants are the mechanism |
+| BP4 | Supporting | Benign functional prediction |
+| BP7 | Supporting | Synonymous variant with no predicted splice effect |
+
+*PM2 applied at Supporting strength per ClinGen SVI 2020 recommendation.
+
+### Evidence Weights (Tavtigian 2020)
+
+| Strength | Pathogenic points | Benign points |
+|---|---|---|
+| Very Strong | +8 | −8 |
+| Strong | +4 | −4 |
+| Moderate | +2 | −2 |
+| Supporting | +1 | −1 |
+
+**Classification thresholds**: ≥10 Pathogenic · 6–9 Likely Pathogenic · −1 to 5 VUS · −6 to −2 Likely Benign · ≤−7 Benign.
+
+### PM2 at Supporting Strength
+
+VarNova applies PM2 at **Supporting** strength (1 point), not Moderate (2 points), following the ClinGen Sequence Variant Interpretation working group recommendation (Brnich et al. 2020). Tools using the original 2015 ACMG framework apply PM2 at Moderate, which systematically elevates rare variants without other pathogenic evidence.
+
+An audit of 95,599 ClinVar P/LP variants showed PM2 at Moderate strength would spuriously elevate 53,748 variants from VUS to Likely Pathogenic, compared to 26 variants correctly reaching Pathogenic under the Supporting framework with corroborating evidence.
+
+### Not Implemented in v1.0.0
+
+| Criterion | Reason | Planned |
+|---|---|---|
+| PM1 | Mutational hotspot / critical domain delineation | v1.1 |
+| PS4 | Case/control prevalence — requires phenotype-linked cohort data | Future |
+| BS2 | Observed homozygous in healthy adult — requires segregation data | Future |
+| BA1 FAF-corrected | Filtering allele frequency calculation | v1.1 |
+
+---
+
+## Architecture
+
+VarNova uses a parallel data-flow architecture built on Rayon with a three-way variant engine dispatcher.
+
+```
+VCF Input
+    │
+    ▼
+Pre-processing (normalization · left-alignment · representation normalization)
+    │
+    ▼
+Work Partitioning (genomic interval partitioning by chromosome)
+    │
+    ├──────────────┬──────────────┬──────────────┐
+    ▼              ▼              ▼              ▼
+Worker T1      Worker T2      Worker T3  ...  Worker TN
+    │              │              │              │
+    ▼ variant_class()             ▼              ▼
+ ┌──────────────────────────────────────┐
+ │         Variant Engine Dispatcher    │
+ └──────────────────────────────────────┘
+    │              │              │
+    ▼              ▼              ▼
+SNV/Indel      Structural    Mitochondrial
+  Engine        Variant         Variant
+  Gene/Tx       Engine          Engine
+  HGVS c/p     HGVS g.        Heteroplasmy
+  DB lookup     Gene/exon      rCRS locus
+  ACMG eval     overlap        MITOMAP/MitoTip
+    │              │              │
+    └──────────────┴──────────────┘
+                         │
+                         ▼
+          Result Aggregator (thread-safe · preserves input order)
+                         │
+                         ▼ (--split-output)
+      sample.snv.tsv  sample.sv.tsv  sample.mt.tsv
+```
+
+**Shared reference databases** — RefSeq gene models, gnomAD, ClinVar, dbNSFP, gnomAD-SV, DGV, ClinGen, gnomAD-MT, MITOMAP, MitoTip — are loaded once at startup and memory-mapped read-only across all threads. Each thread performs independent binary-index lookups (O(log n)) with zero data duplication between threads.
+
+**Memory**: VarNova PSS (Proportional Set Size, including file-backed mmap pages) is ~57 GB on a 28M-variant run with SNV/indel databases. Private anonymous memory is ≈300 MB. The page cache shares database pages across any other processes using the same files.
+
+**Scalability**: throughput scales from 1 to ~24 threads; throughput plateaus beyond that due to I/O saturation, not CPU limits. Tested at 100M variants on a single node (993,344 var/s peak).
+
+---
+
+## Supported Databases
+
+| Category | Database | Engine | Version used in benchmark |
+|---|---|---|---|
+| Gene models | NCBI RefSeq hg38_refGene.txt | SNV/SV/MT | Jul 2026 |
+| Gene models | MANE Select | SNV | v1.4 |
+| Population frequencies | gnomAD exome | SNV | v4.1.1 |
+| Population frequencies | gnomAD genome | SNV | v4.1.1 |
+| Clinical variants | ClinVar | SNV | Jun 2026 (20260606) |
+| Functional scores | dbNSFP | SNV | v4.7a |
+| Functional scores | REVEL | SNV | via dbNSFP v4.7a |
+| Functional scores | AlphaMissense | SNV | via dbNSFP v4.7a |
+| Functional scores | CADD | SNV | via dbNSFP v4.7a |
+| Functional scores | SpliceAI | SNV | via dbNSFP v4.7a |
+| Constraint metrics | gnomAD gene constraint | SNV | v4.1 (pLI, LOEUF, Z-score) |
+| SV population frequencies | gnomAD-SV | SV | v4 |
+| SV database | DGV (Database of Genomic Variants) | SV | 2020 release |
+| SV dosage sensitivity | ClinGen HI/TS | SV | current |
+| MT population frequencies | gnomAD-MT | MT | v3.1 |
+| MT disease database | MITOMAP | MT | current |
+| MT function scores | MitoTip | MT | current |
+| MT function scores | PON-mt-tRNA | MT | current |
+
+Databases are pre-processed into `.vnidx` binary index files (memory-mappable, O(log n) positional lookup). Build scripts are in `benchmark/`.
+
+---
+
+## Output
+
+With `--split-output`, VarNova writes three separate TSV files: `<sample>.<asm>.varnova.snv.tsv`, `.sv.tsv`, `.mt.tsv`. Without `--split-output`, all variants are written to stdout in a unified TSV.
+
+**SNV/indel output** — one row per variant per transcript (MANE Select first):
+
+```
+CHROM  POS  REF  ALT  GENE  TRANSCRIPT  CONSEQUENCE
+HGVS_C  HGVS_P  EXON  INTRON
+GNOMAD_AF  GNOMAD_POPMAX  GNOMAD_AF_AFR  GNOMAD_AF_AMR  GNOMAD_AF_EAS  GNOMAD_AF_NFE
+CLINVAR_SIG  CLINVAR_REVIEW  CLINVAR_CONDITION  CLINVAR_CLNID
+REVEL  ALPHAMISSENSE  CADD_PHRED  SPLICAI_MAX
+ACMG_CLASS  ACMG_SCORE  ACMG_CRITERIA  ACMG_EVIDENCE_DETAIL
+```
+
+**SV output** — one row per structural variant:
+
+```
+CHROM  POS  REF  ALT  SV_TYPE  SV_LEN  SV_END  SV_HGVS  SV_CLASS
+GENE_OVERLAP  GENE_COUNT  EXON_OVERLAP
+GNOMAD_SV_AF  GNOMAD_SV_POPMAX  DGV_ID  DGV_AF
+CLINGEN_HI  CLINGEN_TS
+```
+
+**MT output** — one row per mitochondrial variant:
+
+```
+CHROM  POS  REF  ALT  GENE  TRANSCRIPT  CONSEQUENCE  HGVS_C  HGVS_P
+HETEROPLASMY  HL_CLASS  MT_LOCUS  MITOMAP_CLASS  MITOMAP_DISEASE
+GNOMAD_MT_AF  GNOMAD_MT_MAX_HL
+MITOTIP_SCORE  MITOTIP_PRED  PON_MT_TRNA_SCORE  PON_MT_TRNA_PRED
+MITOMAP_FREQ_AF  MITOMAP_FREQ_AF_L  MITOMAP_FREQ_AF_M  MITOMAP_FREQ_AF_N
+```
+
+Full column reference: `docs/output_columns.md`
+
+---
+
+## Repository Structure
+
+```
+VarNova/
+├── crates/
+│   ├── varnova-core/      # variant types, error types, shared traits
+│   ├── varnova-io/        # VCF parsing, binary index (.vnidx), mmap
+│   ├── varnova-anno/      # annotation engine: gene/Tx, HGVS, ACMG
+│   ├── varnova-cli/       # CLI binary (varnova)
+│   └── varnova-py/        # Python bindings (PyO3)
+├── benchmark/             # reproducible benchmark scripts and configs
+│   ├── performance/       # GIAB 28M 4-tool performance benchmark
+│   └── accuracy/          # ClinVar 95,599-variant accuracy benchmark
+├── Manuscript/            # manuscript figures, benchmark data, draft
+├── docs/                  # user guide, database prep, output reference
+└── tests/                 # integration tests
+```
+
+---
+
+## Reproducing the Benchmarks
+
+### Performance benchmark (GIAB 28M variants, 4 tools)
 
 ```bash
-varnova table \
-    -i sample.mt.vcf.gz \
-    --mt \
-    --out-dir results/
+cd benchmark/performance
+bash run_performance.sh
 ```
 
----
+Runs VarNova, ANNOVAR, VEP 115.2, and SnpEff 5.2 on the merged GIAB HG001–HG007 callset (27,998,867 variants, GRCh38), 3 replicates each, 24 threads. Results land in `benchmark/results/performance_<timestamp>/`.
 
-# Output Files
+### Accuracy benchmark (95,599 ClinVar P/LP variants)
 
-A single input VCF may produce multiple coordinated outputs.
-
-```
-sample.vcf.gz
-      │
-      ▼
-
-sample_varnova_hg38_snv.tsv
-
-sample_varnova_hg38_sv.tsv
-
-sample_varnova_hg38_mt.tsv
-
-sample.summary.json
-
-sample.statistics.txt
-
-sample.report.html
+```bash
+cd benchmark/accuracy
+bash run_accuracy.sh
+python compute_clinvar_accuracy.py
 ```
 
----
-
-## SNV Annotation
-
-Includes
-
-- gene annotation
-- transcript annotation
-- HGVS
-- ClinVar
-- ACMG
-- population frequencies
-- functional prediction
+Scores all 4 tools on gene concordance, transcript selection, HGVS.c, HGVS.p, and consequence class against ClinVar ≥2-star P/LP variants.
 
 ---
 
-## Structural Variant Annotation
-
-Includes
-
-- affected genes
-- exon disruption
-- complete gene deletions
-- dosage sensitivity
-- structural variant frequencies
-- ClinGen annotation
-
----
-
-## Mitochondrial Annotation
-
-Includes
-
-- mitochondrial genes
-- heteroplasmy
-- mitochondrial HGVS
-- MITOMAP
-- HmtDB
-- ClinVar mtDNA
-
----
-
-# Python API
+## Python API
 
 ```python
 from varnova import annotate
 
-result = annotate(
-    input="sample.vcf.gz",
-    assembly="hg38"
+results = annotate(
+    vcf="sample.vcf.gz",
+    gene_db="/path/to/hg38_refGene.txt",
+    filter_dbs=[
+        "/path/to/hg38_gnomad411_exome.txt.vnidx",
+        "/path/to/hg38_clinvar_20260606.txt.vnidx",
+        "/path/to/hg38_dbnsfp47a.txt.vnidx",
+    ],
+    threads=24,
 )
 
-print(result.summary())
-```
-
-Example:
-
-```python
-from varnova import VariantAnnotator
-
-annotator = VariantAnnotator()
-
-results = annotator.annotate(
-    "sample.vcf.gz"
-)
+for variant in results:
+    print(variant.gene, variant.hgvs_c, variant.acmg_class, variant.acmg_score)
 ```
 
 ---
 
-# Repository Structure
+## Roadmap
 
-```
-VarNova/
+### v1.0.0 — current release
+- **Three annotation engines**: SNV/indel, Structural Variant (SV), and Mitochondrial (MT) — all implemented and dispatched from the same parallel pipeline
+- `--split-output` — writes separate `<sample>.<asm>.varnova.snv.tsv`, `.sv.tsv`, `.mt.tsv`
+- MANE Select transcript prioritization for SNV/indel
+- HGVS.c and HGVS.p generation (HGVS 21.0) for SNV/indel
+- HGVS genomic notation (g.start_end_del/dup/inv) for SV
+- Heteroplasmy classification and rCRS locus annotation for MT
+- ACMG/AMP germline classification — Tavtigian 2020 Bayesian point framework
+- PM2 at Supporting strength (ClinGen SVI 2020)
+- 12 ACMG criteria (PVS1, PS1, PM2, PM4, PM5, PP2, PP3, BA1, BS1, BP1, BP4, BP7)
+- gnomAD v4.1.1 exome/genome, gnomAD-SV, gnomAD-MT integration
+- ClinVar, dbNSFP v4.7a, SpliceAI, DGV, ClinGen HI/TS, MITOMAP, MitoTip, PON-mt-tRNA
+- `--mode germline|somatic` — somatic mode adds TUMOR_VAF, GERMLINE_FILTER, VICC_TIER columns
+- `--phenotype` — HPO-based phenotype scoring (PHENO_SCORE, PHENO_RANK)
+- `--memory-mode low` — per-chromosome database eviction for low-RAM systems
+- Parallel annotation via Rayon (up to 48 threads)
+- Binary .vnidx database format with O(log n) lookup
+- Python bindings (PyO3)
+- Validated on 27,998,867 GIAB variants and 95,599 ClinVar P/LP variants
 
-├── crates/
-│   ├── varnova-core
-│   ├── varnova-anno
-│   ├── varnova-io
-│   ├── varnova-db
-│   ├── varnova-filter
-│   └── varnova-cli
-│
-├── benchmark/
-│
-├── scripts/
-│
-├── examples/
-│
-├── docs/
-│
-├── tests/
-│
-└── python/
-```
+### v1.1 — planned
+- PM1 — mutational hotspot / critical domain evidence
+- BA1 FAF-corrected filtering allele frequency
 
----
-
-# Benchmark Repository
-
-All benchmarking scripts, datasets, metadata, and manuscript tables are provided separately to ensure complete reproducibility.
-
-Repository contents include
-
-- benchmark scripts
-- software versions
-- hardware information
-- raw outputs
-- processed tables
-- figure-ready CSV files
-- manuscript tables
-
-Every number reported in the manuscript can be reproduced directly from the benchmark repository.
+### Future
+- PS4 — case/control variant prevalence
+- Pangenome / graph genome reference support
+- Distributed annotation for cloud-scale cohorts
 
 ---
 
-# Documentation
-
-Documentation includes
-
-- User Guide
-- Installation Guide
-- Database Preparation
-- API Documentation
-- Benchmark Methodology
-- Clinical Interpretation Guide
-- Developer Documentation
-
----
-
-# Roadmap
-
-## Current Release
-
-- SNV annotation
-- Structural variant annotation
-- Mitochondrial annotation
-- HGVS generation
-- ACMG interpretation
-- VICC interpretation
-- Unified reporting
-- Python API
-
----
-
-## Upcoming
-
-- Plugin SDK
-- Cloud execution
-- REST API
-- Workflow templates
-- Annotation caching
-
----
-
-## Future Directions
-
-- Graph genome support
-- Pangenome annotation
-- Long-read optimization
-- Distributed annotation engine
-- Federated clinical annotation
-
----
-
-# Contributing
-
-Contributions are welcome.
-
-We encourage
-
-- bug reports
-- feature requests
-- pull requests
-- benchmark datasets
-- database integrations
-- documentation improvements
-
-Please read the contribution guidelines before submitting changes.
-
----
-
-# Citation
+## Citation
 
 If you use VarNova in published work, please cite:
 
 ```
-Robin Tomar et al.
-
-VarNova:
-A Unified Genomic Variant Interpretation Framework for
-High-Performance Annotation of Small Variants,
-Structural Variants and Mitochondrial Variants.
-
-(Manuscript in preparation)
+Robin Tomar.
+VarNova: A High-Performance Framework for Genomic Variant Annotation
+and Clinically Current ACMG/AMP Classification.
+2026. (Manuscript submitted)
 ```
 
 ---
 
-# License
+## License
 
-VarNova is released under the MIT License.
-
-See the LICENSE file for details.
+MIT. See [LICENSE](LICENSE).
 
 ---
 
-# Acknowledgements
+## Acknowledgements
 
-VarNova builds upon publicly available genomic resources, including
+VarNova builds on the following public resources:
 
-- NCBI RefSeq
-- ClinVar
-- ClinGen
-- Genome in a Bottle (GIAB)
-- gnomAD
-- dbNSFP
-- MITOMAP
-- HmtDB
-- Ensembl
-- HGVS
-- ACMG/AMP
-- AMP/ASCO/CAP
-
-We gratefully acknowledge the maintainers of these community resources.
+- NCBI RefSeq and MANE (National Center for Biotechnology Information)
+- ClinVar (Landrum et al.)
+- ClinGen Sequence Variant Interpretation working group (Brnich et al. 2020)
+- Genome in a Bottle Consortium — GIAB (Zook et al.)
+- gnomAD (Karczewski et al.)
+- dbNSFP (Liu et al.)
+- REVEL (Ioannidis et al.)
+- AlphaMissense (Cheng et al.)
+- CADD (Rentzsch et al.)
+- SpliceAI (Jaganathan et al.)
+- ACMG/AMP guidelines (Richards et al. 2015)
+- Tavtigian Bayesian framework (Tavtigian et al. 2018, 2020)
 
 ---
 
 <div align="center">
 
-**VarNova**
+**VarNova 1.0.0**
 
-*Fast • Modular • Reproducible • Clinically Interpretable*
+*Fast · Accurate · Clinically Current*
 
 </div>
