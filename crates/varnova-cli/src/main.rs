@@ -1592,7 +1592,8 @@ fn annotate_one_variant(
             .and_then(|off| db_values.get(off))
             .and_then(|v| parse_first_score(v));
 
-        let result = classify_acmg(&anno, gnomad_af, gnomad_loaded, clinvar_sig,
+        let constraint = constraint_db.and_then(|db| db.constraint_for(&anno.gene));
+        let result = classify_acmg(&anno, constraint, gnomad_af, gnomad_loaded, clinvar_sig,
             sift, polyphen, cadd, revel, alpha, spliceai, eve);
         let evidence = if result.criteria.is_empty() {
             ".".to_string()

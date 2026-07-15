@@ -92,6 +92,15 @@ impl ConstraintDb {
 
     pub fn len(&self) -> usize { self.genes.len() }
     pub fn is_empty(&self) -> bool { self.genes.is_empty() }
+
+    /// Return (LOEUF, mis_z) for `gene`, or None if not in the DB.
+    /// LOEUF < 0.35 = strongly constrained; > 0.65 = mild; > 1.0 = tolerant.
+    pub fn constraint_for(&self, gene: &str) -> Option<(f64, f64)> {
+        let s = self.genes.get(gene)?;
+        let loeuf = s.loeuf.parse::<f64>().ok()?;
+        let mis_z = s.mis_z.parse::<f64>().unwrap_or(0.0);
+        Some((loeuf, mis_z))
+    }
 }
 
 pub fn constraint_tsv_header() -> &'static str {

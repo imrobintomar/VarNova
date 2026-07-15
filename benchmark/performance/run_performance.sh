@@ -57,9 +57,14 @@ log " Reps   : ${N_REPS}"
 log "==================================================================="
 
 # ── Prerequisites ─────────────────────────────────────────────────────────────
+# Set VARNOVA_ONLY=1 to benchmark VarNova alone (skip ANNOVAR, VEP, SnpEff).
+VARNOVA_ONLY="${VARNOVA_ONLY:-0}"
+
 require_file "${VARNOVA}"
-require_file "${ANNOVAR_TABLE_PL}"
-require_file "${ANNOVAR_CONVERT_PL}"
+if [[ "${VARNOVA_ONLY}" != "1" ]]; then
+    require_file "${ANNOVAR_TABLE_PL}"
+    require_file "${ANNOVAR_CONVERT_PL}"
+fi
 require_file "${GIAB_MERGED}"
 
 N_VARIANTS=$(count_vcf "${GIAB_MERGED}")
@@ -139,6 +144,9 @@ done
 
 # ── ANNOVAR ───────────────────────────────────────────────────────────────────
 # Full pipeline via table_annovar.pl: refGene + avsnp151 + gnomad411_exome + clinvar + dbnsfp
+if [[ "${VARNOVA_ONLY}" == "1" ]]; then
+    log "VARNOVA_ONLY=1 — skipping ANNOVAR, VEP, SnpEff."
+else
 #
 # Timing methodology: convert2annovar.pl is a mandatory pre-processing step that
 # every ANNOVAR user must run. Its wall time is measured once and added to rep 1
@@ -330,6 +338,8 @@ for rep in $(seq 1 "${N_REPS}"); do
         "${JAVA_BIN} -Xmx32g -jar ${SNPEFF_JAR} ann ${SNPEFF_DB_ACTIVE} -noStats -noLog ${GIAB_MERGED} \
         ${SNPSIFT_PIPELINE} > ${out_vcf}"
 done
+
+fi  # end VARNOVA_ONLY gate
 
 # ── Summarise: mean ± SD per tool ─────────────────────────────────────────────
 log ""

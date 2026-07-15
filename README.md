@@ -68,7 +68,9 @@ VEP and SnpEff use Ensembl transcripts; HGVS/transcript concordance against Clin
 | HGVS.p | 71.75% | 80.12% | −8.4 pp |
 
 HGVS.c indel gap (81.21%) reflects differences in 3′-normalization conventions (dup vs ins notation, anchor nucleotide handling). SNV accuracy (98.78%) confirms the HGVS engine is highly accurate for substitutions.  
-HGVS.p gap vs ANNOVAR reflects framshift position numbering from 3′-normalization differences and splice variant protein consequence reporting.
+HGVS.p gap vs ANNOVAR reflects frameshift position numbering from 3′-normalization differences and splice variant protein consequence reporting.
+
+**Frameshift HGVS.p notation** follows HGVS v21 §12.3: VarNova reports `p.Leu123Phefs*8` (first altered residue + distance to stop codon), translated directly from the altered mRNA. In-frame insertions report `p.Leu123_Phe124insGly` notation instead of `p.?`.
 
 #### Consequence class concordance (all 4 tools)
 
@@ -203,17 +205,17 @@ VarNova implements the Tavtigian 2018/2020 quantitative Bayesian point framework
 
 | Criterion | Strength | Implementation |
 |---|---|---|
-| PVS1 | Very Strong | Loss-of-function in haploinsufficient gene |
+| PVS1 | Very Strong / Strong / Moderate | LoF in haploinsufficient gene. Applied at Very Strong (+8) for frameshift/stop-gain; Strong (+4) for SplicingVariant and StartLoss (ClinGen SVI 2019). Reduced to Strong when LOEUF > 0.65 (mild constraint), removed when LOEUF > 1.0 (tolerant). Reduced to Moderate (+2, PVS1_M_NMD) for last-exon variants where NMD-escape is likely. |
 | PS1 | Strong | Same amino acid change as established pathogenic ClinVar variant |
 | PM2 | Supporting* | Absent or rare in gnomAD (downgraded from Moderate — see below) |
 | PM4 | Moderate | In-frame indel or stop-loss |
 | PM5 | Moderate | Novel missense at codon of known pathogenic missense |
-| PP2 | Supporting | Missense in gene with low benign missense tolerance |
-| PP3 | Supporting | Deleterious functional prediction (REVEL, AlphaMissense) |
+| PP2 | Supporting | Missense in gene with low benign missense tolerance (curated list) or gnomAD mis_z > 3.09 (99th-percentile missense constraint) |
+| PP3 / PP3_AM | Supporting | AlphaMissense > 0.564 (primary, Cheng et al. 2023 calibrated threshold); falls back to ≥3/4 damaging votes (SIFT, PolyPhen, CADD, EVE) when AlphaMissense unavailable |
 | BA1 | Stand-alone | High allele frequency — benign stand-alone |
 | BS1 | Strong | Allele frequency greater than expected for disorder |
 | BP1 | Supporting | Missense in gene where truncating variants are the mechanism |
-| BP4 | Supporting | Benign functional prediction |
+| BP4 / BP4_AM | Supporting | AlphaMissense < 0.340 (primary, Cheng et al. 2023 calibrated threshold); falls back to ≥3/4 benign votes (SIFT, PolyPhen, CADD, EVE) when AlphaMissense unavailable |
 | BP7 | Supporting | Synonymous variant with no predicted splice effect |
 
 *PM2 applied at Supporting strength per ClinGen SVI 2020 recommendation.
@@ -287,7 +289,7 @@ SNV/Indel      Structural    Mitochondrial
 
 **Shared reference databases** — RefSeq gene models, gnomAD, ClinVar, dbNSFP, gnomAD-SV, DGV, ClinGen, gnomAD-MT, MITOMAP, MitoTip — are loaded once at startup and memory-mapped read-only across all threads. Each thread performs independent binary-index lookups (O(log n)) with zero data duplication between threads.
 
-**Memory**: VarNova PSS (Proportional Set Size, including file-backed mmap pages) is ~57 GB on a 28M-variant run with SNV/indel databases. Private anonymous memory is ≈300 MB. The page cache shares database pages across any other processes using the same files.
+**Memory**: VarNova PSS (Proportional Set Size, including file-backed mmap pages) is ~57 GB on a 28M-variant run with SNV/indel databases. Private anonymous memory is ≈300 MB. The page cache shares database pages across any other processes using the same files. Each .vnidx binary index section is prefetched at open (`MADV_WILLNEED`); `--memory-mode low` evicts completed chromosome pages via `MADV_DONTNEED` at chromosome boundaries, keeping peak RSS at ~3–4 GB on machines with <32 GB RAM.
 
 **Scalability**: throughput scales from 1 to ~24 threads; throughput plateaus beyond that due to I/O saturation, not CPU limits. Tested at 100M variants on a single node (993,344 var/s peak).
 
@@ -426,22 +428,40 @@ for variant in results:
 ## Roadmap
 
 ### v1.0.0 — current release
+
+**Annotation engines**
 - **Three annotation engines**: SNV/indel, Structural Variant (SV), and Mitochondrial (MT) — all implemented and dispatched from the same parallel pipeline
 - `--split-output` — writes separate `<sample>.<asm>.varnova.snv.tsv`, `.sv.tsv`, `.mt.tsv`
 - MANE Select transcript prioritization for SNV/indel
+
+**HGVS nomenclature**
 - HGVS.c and HGVS.p generation (HGVS 21.0) for SNV/indel
+- Frameshift HGVS.p per v21 §12.3 — reports `p.Leu123Phefs*8` (first altered residue + distance to premature stop, translated from altered mRNA)
+- In-frame insertion HGVS.p — `p.Leu123_Phe124insGly` notation; no longer emits `p.?`
 - HGVS genomic notation (g.start_end_del/dup/inv) for SV
-- Heteroplasmy classification and rCRS locus annotation for MT
+
+**ACMG/AMP classification**
 - ACMG/AMP germline classification — Tavtigian 2020 Bayesian point framework
 - PM2 at Supporting strength (ClinGen SVI 2020)
-- 12 ACMG criteria (PVS1, PS1, PM2, PM4, PM5, PP2, PP3, BA1, BS1, BP1, BP4, BP7)
+- 12 ACMG criteria (PVS1, PS1, PM2, PM4, PM5, PP2, PP3/PP3_AM, BA1, BS1, BP1, BP4/BP4_AM, BP7)
+- PVS1 for frameshift and stop-gain (Very Strong); SplicingVariant and StartLoss (Strong per ClinGen SVI 2019)
+- PVS1 LOEUF modulation: reduced to Strong when LOEUF > 0.65; removed when LOEUF > 1.0 (tolerant gene)
+- PVS1 NMD-escape: reduced to Moderate for last-exon stop-gain/frameshift variants
+- PP2 gated on gnomAD mis_z > 3.09 (99th-percentile missense constraint) in addition to curated gene list
+- PP3_AM / BP4_AM: AlphaMissense thresholds (>0.564 pathogenic, <0.340 benign; Cheng et al. 2023) as primary predictors; 4-tool vote fallback when AlphaMissense unavailable
+
+**Databases and I/O**
 - gnomAD v4.1.1 exome/genome, gnomAD-SV, gnomAD-MT integration
+- gnomAD gene constraint (LOEUF, mis_z) for PVS1 modulation and PP2 gating
 - ClinVar, dbNSFP v4.7a, SpliceAI, DGV, ClinGen HI/TS, MITOMAP, MitoTip, PON-mt-tRNA
 - `--mode germline|somatic` — somatic mode adds TUMOR_VAF, GERMLINE_FILTER, VICC_TIER columns
 - `--phenotype` — HPO-based phenotype scoring (PHENO_SCORE, PHENO_RANK)
-- `--memory-mode low` — per-chromosome database eviction for low-RAM systems
+
+**Performance and memory**
 - Parallel annotation via Rayon (up to 48 threads)
 - Binary .vnidx database format with O(log n) lookup
+- Index section prefetched into page cache at open (MADV_WILLNEED)
+- `--memory-mode low` — releases per-chromosome mmap pages after processing; keeps peak RSS at ~3–4 GB on constrained machines vs ~57 GB default
 - Python bindings (PyO3)
 - Validated on 27,998,867 GIAB variants and 95,599 ClinVar P/LP variants
 

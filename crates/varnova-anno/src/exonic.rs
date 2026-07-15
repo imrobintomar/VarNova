@@ -325,6 +325,42 @@ fn aa3(aa: u8) -> &'static str {
     }
 }
 
+/// Build the altered mRNA (splicing in `extra` bases or removing `removed` bases
+/// starting at `shift_pos`), then translate codon-by-codon from the first
+/// affected codon.  Returns (alt_aa_at_first_affected_codon, Some(codons_to_stop))
+/// where the count is inclusive of the stop codon itself (Ter1 = stop is the very
+/// first new codon).  Returns None for the distance when the altered mRNA runs off
+/// the end before a stop is encountered (reads through into UTR/intron sequence).
+fn stop_distance(
+    mrna:      &[u8],
+    cds_start: usize,  // 0-based index of first CDS base in mrna
+    shift_pos: usize,  // 0-based position of first altered base in original mrna
+    extra:     &[u8],  // bases to insert (empty for deletions)
+    removed:   usize,  // bases to remove (0 for insertions)
+    mito:      bool,
+) -> (u8, Option<u32>) {
+    let split = shift_pos.min(mrna.len());
+    let after = (shift_pos + removed).min(mrna.len());
+    let altered: Vec<u8> = mrna[..split].iter()
+        .chain(extra)
+        .chain(&mrna[after..])
+        .copied().collect();
+    let codon_idx = split.saturating_sub(cds_start) / 3;
+    let scan_from = cds_start + codon_idx * 3;
+    let alt_aa = if scan_from + 2 < altered.len() {
+        translate(&[altered[scan_from], altered[scan_from+1], altered[scan_from+2]], mito)
+    } else { b'?' };
+    let mut pos = scan_from;
+    let mut dist = 0u32;
+    loop {
+        if pos + 2 >= altered.len() { return (alt_aa, None); }
+        let aa = translate(&[altered[pos], altered[pos+1], altered[pos+2]], mito);
+        dist += 1;
+        if aa == b'*' { return (alt_aa, Some(dist)); }
+        pos += 3;
+    }
+}
+
 // ── Coding indel HGVS ─────────────────────────────────────────────────────────
 
 /// Classify a coding insertion or deletion with full HGVS notation.
@@ -427,9 +463,29 @@ pub fn classify_coding_indel(
             if codon_start + 2 < mrna.len() {
                 let wt_codon = [mrna[codon_start], mrna[codon_start+1], mrna[codon_start+2]];
                 let wt_aa = translate(&wt_codon, mito);
-                format!("p.{}{}fs", aa3(wt_aa), aa_pos)
+                let (alt_aa, stop_d) = stop_distance(mrna, cds_mrna_start as usize - 1,
+                                                     ins_point + 1, ins, 0, mito);
+                match stop_d {
+                    Some(d) => format!("p.{}{}{}fs*{}", aa3(wt_aa), aa_pos, aa3(alt_aa), d),
+                    None    => format!("p.{}{}{}fs*?", aa3(wt_aa), aa_pos, aa3(alt_aa)),
+                }
             } else { "p.?".into() }
-        } else { "p.?".into() };
+        } else {
+            // NonframeshiftInsertion: HGVS.p in-frame insertion notation
+            let c0 = (cds_mrna_start as usize - 1) + ((cds_pos as usize - 1) / 3) * 3;
+            let c1 = c0 + 3;
+            let aa_before = if c0 + 2 < mrna.len() {
+                aa3(translate(&[mrna[c0], mrna[c0+1], mrna[c0+2]], mito))
+            } else { "?" };
+            let aa_after = if c1 + 2 < mrna.len() {
+                aa3(translate(&[mrna[c1], mrna[c1+1], mrna[c1+2]], mito))
+            } else { "?" };
+            let n_ins_aa = ins.len() / 3;
+            let inserted: String = (0..n_ins_aa)
+                .map(|i| aa3(translate(&[ins[i*3], ins[i*3+1], ins[i*3+2]], mito)))
+                .collect::<Vec<_>>().join("");
+            format!("p.{}{}_{}{}ins{}", aa_before, aa_pos, aa_after, aa_pos + 1, inserted)
+        };
 
         return Some(ExonicAnnotation {
             func,
@@ -491,7 +547,12 @@ pub fn classify_coding_indel(
             if codon_start + 2 < mrna.len() {
                 let wt_codon = [mrna[codon_start], mrna[codon_start+1], mrna[codon_start+2]];
                 let wt_aa = translate(&wt_codon, mito);
-                format!("p.{}{}fs", aa3(wt_aa), aa_pos)
+                let (alt_aa, stop_d) = stop_distance(mrna, cds_mrna_start as usize - 1,
+                                                     del_start_abs, &[], del_len_usize, mito);
+                match stop_d {
+                    Some(d) => format!("p.{}{}{}fs*{}", aa3(wt_aa), aa_pos, aa3(alt_aa), d),
+                    None    => format!("p.{}{}{}fs*?", aa3(wt_aa), aa_pos, aa3(alt_aa)),
+                }
             } else { "p.?".into() }
         } else {
             // in-frame deletion: p.Lys41del or p.Lys41_Arg43del
@@ -573,10 +634,6 @@ pub fn classify_coding_delins(
         format!("c.{}_{}delins{}", cds_lo, cds_hi, alt_coding)
     };
 
-    // Protein: report the first affected amino acid as anchor.
-    // Full in-frame delins protein prediction requires re-translating the
-    // edited mRNA — reporting p.AAANNfs for frameshifts and p.AAANNdelins?
-    // for in-frame is the standard conservative approach.
     let aa_pos     = (cds_lo - 1) / 3 + 1;
     let codon_base = (cds_mrna_start as usize - 1) + ((cds_lo as usize - 1) / 3) * 3;
     let wt_aa      = if codon_base + 2 < mrna.len() {
@@ -584,7 +641,14 @@ pub fn classify_coding_delins(
         aa3(translate(&c, mito))
     } else { "?" };
     let prot = if func == FuncClass::FrameshiftBlockSubstitution {
-        format!("p.{}{}fs", wt_aa, aa_pos)
+        let shift_pos = (cds_mrna_start as usize - 1) + (cds_lo as usize - 1);
+        let (alt_aa, stop_d) = stop_distance(mrna, cds_mrna_start as usize - 1,
+                                             shift_pos, alt_coding.as_bytes(),
+                                             ref_len as usize, mito);
+        match stop_d {
+            Some(d) => format!("p.{}{}{}fs*{}", wt_aa, aa_pos, aa3(alt_aa), d),
+            None    => format!("p.{}{}{}fs*?", wt_aa, aa_pos, aa3(alt_aa)),
+        }
     } else {
         format!("p.{}{}delins?", wt_aa, aa_pos)
     };

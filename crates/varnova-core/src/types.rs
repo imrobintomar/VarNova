@@ -310,6 +310,10 @@ pub struct Annotation {
     /// BP7 ("no predicted splice impact") must not fire there even though
     /// the variant is classified as exonic/synonymous.
     pub near_splice_boundary: bool,
+    /// True if the variant falls in the final (most 3') exon of the transcript.
+    /// Used by ACMG PVS1: stop-gains/frameshifts in the last exon often escape
+    /// NMD, so PVS1 is reduced to Moderate per ClinGen SVI 2019 guidance.
+    pub is_last_exon: bool,
 
     // ── Legacy fields ─────────────────────────────────────────────────────────
     pub transcript: String,

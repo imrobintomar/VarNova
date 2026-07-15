@@ -289,6 +289,24 @@ pub fn annotate_gene_thresh(
     let exonic_func = best_exonic_func;
     let aa_change_full = aa_parts.join(",");
 
+    // Detect whether the variant falls in the last exon of the best transcript.
+    // Parsed from the "exonN" token in aa_change_full; total exon count looked
+    // up from the transcripts vector. Used for ACMG PVS1 NMD-escape reduction.
+    let is_last_exon = {
+        let exon_num = aa_change_full.split(':')
+            .find(|s| s.starts_with("exon"))
+            .and_then(|s| s.strip_prefix("exon"))
+            .and_then(|n| n.parse::<u32>().ok());
+        let total_exons = if !first_tx.is_empty() {
+            transcripts.iter()
+                .find(|t| t.name.split('#').next().unwrap_or("") == first_tx)
+                .map(|t| t.exons.len() as u32)
+        } else {
+            None
+        };
+        matches!((exon_num, total_exons), (Some(n), Some(t)) if n == t)
+    };
+
     Annotation {
         variant:        variant.clone(),
         func:           best_func,
@@ -298,6 +316,7 @@ pub fn annotate_gene_thresh(
         exonic_func,
         aa_change_full,
         near_splice_boundary,
+        is_last_exon,
         transcript:     first_tx,
         extra:          vec![],
     }
@@ -651,6 +670,7 @@ fn intergenic(variant: &Variant, index: &GenomeIndex) -> Annotation {
         exonic_func:    ".".into(),
         aa_change_full: String::new(),
         near_splice_boundary: false,
+        is_last_exon:   false,
         transcript:     String::new(),
         extra:          vec![],
     }
