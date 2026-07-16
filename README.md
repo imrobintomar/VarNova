@@ -18,19 +18,19 @@
 
 ## Overview
 
-**VarNova** is a high-performance genomic variant annotation and ACMG/AMP germline classification tool written in Rust. It dispatches variants by class — SNV/indel, structural variant (SV), and mitochondrial (MT) — to dedicated annotation engines, each producing a separate output file. All engines run in the same parallel pipeline against shared memory-mapped databases.
+**VarNova** is a high-performance genomic variant annotation and ACMG/AMP germline classification tool written in Rust. It dispatches variants by class SNV/indel, structural variant (SV), and mitochondrial (MT)  to dedicated annotation engines, each producing a separate output file. All engines run in the same parallel pipeline against shared memory-mapped databases.
 
-On 28 million real SNV/indel variants (GIAB HG001–HG007, GRCh38), VarNova annotates at **38,034 variants/second** — **3.7× faster than ANNOVAR**, **9.8× faster than VEP**, and **9.2× faster than SnpEff** — under identical 24-thread conditions with the same databases.
+On 28 million real SNV/indel variants (GIAB HG001–HG007, GRCh38), VarNova annotates at **38,034 variants/second**  **3.7× faster than ANNOVAR**, **9.8× faster than VEP**, and **9.2× faster than SnpEff**  under identical 24-thread conditions with the same databases.
 
 ---
 
 ## Key Results
 
-### Performance — 28M GIAB Variants (GRCh38, n=3 replicates, 24 threads)
+### Performance  28M GIAB Variants (GRCh38, n=3 replicates, 24 threads)
 
 | Tool | Version | Wall time (s) | ±SD | Throughput (var/s) | Peak RAM | vs VarNova |
 |---|---|---|---|---|---|---|
-| **VarNova** | **1.0.0** | **736** | **±3** | **38,034** | 57.5 GB† | — |
+| **VarNova** | **1.0.0** | **736** | **±3** | **38,034** | 57.5 GB† | - |
 | ANNOVAR | 2025-03-02 | 2,715‡ | ±130 | 10,311 | 22.4 GB | 3.7× slower |
 | SnpEff | 5.2 | 6,771 | ±63 | 4,135 | 5.5 GB | 9.2× slower |
 | VEP | 115.2 | 7,214 | ±31 | 3,881 | 1.6 GB | 9.8× slower |
@@ -42,7 +42,7 @@ On 28 million real SNV/indel variants (GIAB HG001–HG007, GRCh38), VarNova anno
 
 ---
 
-### Accuracy — 95,599 ClinVar Pathogenic/Likely Pathogenic Variants (GRCh38, ≥2-star review)
+### Accuracy - 95,599 ClinVar Pathogenic/Likely Pathogenic Variants (GRCh38, ≥2-star review)
 
 #### Gene concordance (all 4 tools)
 
@@ -53,7 +53,7 @@ On 28 million real SNV/indel variants (GIAB HG001–HG007, GRCh38), VarNova anno
 | ANNOVAR 2025 | 99.564% |
 | **VarNova 1.0.0** | **99.563%** |
 
-All tools are equivalent on gene assignment. Residual mismatches reflect gene rename lag (e.g., GBA → GBA1) in RefSeq databases shared by both VarNova and ANNOVAR.
+All tools are equivalent in gene assignment. Residual mismatches reflect gene rename lag (e.g., GBA → GBA1) in RefSeq databases shared by both VarNova and ANNOVAR.
 
 #### HGVS and transcript concordance (RefSeq-based tools)
 
@@ -63,12 +63,12 @@ VEP and SnpEff use Ensembl transcripts; HGVS/transcript concordance against Clin
 |---|---|---|---|
 | Transcript selection | **98.37%** | 84.52% | +13.8 pp |
 | HGVS.c — all variants | **92.51%** | 62.53% | +30.0 pp |
-| HGVS.c — SNVs only | **98.78%** | — | — |
-| HGVS.c — indels only | **81.21%** | — | — |
+| HGVS.c — SNVs only | **98.78%** |  |  |
+| HGVS.c — indels only | **81.21%** |  |  |
 | HGVS.p | 71.75% | 80.12% | −8.4 pp |
 
-HGVS.c indel gap (81.21%) reflects differences in 3′-normalization conventions (dup vs ins notation, anchor nucleotide handling). SNV accuracy (98.78%) confirms the HGVS engine is highly accurate for substitutions.  
-HGVS.p gap vs ANNOVAR reflects frameshift position numbering from 3′-normalization differences and splice variant protein consequence reporting.
+HGVS.c indel gap (81.21%) reflects differences in 3′-normalisation conventions (dup vs ins notation, anchor nucleotide handling). SNV accuracy (98.78%) confirms the HGVS engine is highly accurate for substitutions.  
+HGVS.p gap vs ANNOVAR reflects frameshift position numbering from 3′-normalisation differences and splice variant protein consequence reporting.
 
 **Frameshift HGVS.p notation** follows HGVS v21 §12.3: VarNova reports `p.Leu123Phefs*8` (first altered residue + distance to stop codon), translated directly from the altered mRNA. In-frame insertions report `p.Leu123_Phe124insGly` notation instead of `p.?`.
 
@@ -81,7 +81,7 @@ HGVS.p gap vs ANNOVAR reflects frameshift position numbering from 3′-normaliza
 | VEP 115.2 | 96.61% |
 | **VarNova 1.0.0** | **95.81%** |
 
-Concordance language throughout — ClinVar is the reference dataset, not infallible ground truth.
+Concordance language throughout  ClinVar is the reference dataset, not an infallible ground truth.
 
 ---
 
@@ -95,7 +95,7 @@ Concordance language throughout — ClinVar is the reference dataset, not infall
 | OS | Linux x86-64 | Linux x86-64 |
 | Rust | 1.78+ | latest stable |
 
-VarNova maps annotation databases into shared memory at startup. The OS page cache handles eviction — no special RAM configuration required. On machines with <32 GB RAM, use `--memory-mode low` to evict per-chromosome data after processing.
+VarNova maps annotation databases into shared memory at startup. The OS page cache handles eviction;  no special RAM configuration required. On machines with <32 GB RAM, use `--memory-mode low` to evict per-chromosome data after processing.
 
 ---
 
@@ -131,7 +131,7 @@ varnova table \
     > sample_annotated.tsv
 ```
 
-### Full Clinical Annotation (SNV/indel + SV + MT — all three engines)
+### Full Clinical Annotation (SNV/indel + SV + MT - all three engines)
 
 ```bash
 varnova table \
@@ -151,7 +151,7 @@ varnova table \
 # Writes: sample.hg38.varnova.snv.tsv  sample.hg38.varnova.sv.tsv  sample.hg38.varnova.mt.tsv
 ```
 
-### Gene Annotation Only (fastest mode — no filter-dbs)
+### Gene Annotation Only (fastest mode - no filter-dbs)
 
 ```bash
 varnova table \
@@ -169,31 +169,31 @@ VarNova dispatches every variant to one of three dedicated annotation engines ba
 
 ### SNV / Indel Engine (primary benchmark engine)
 
-- **Gene and transcript** — MANE Select preferred; full multi-transcript annotation available
-- **HGVS nomenclature** — HGVS.c (cDNA) and HGVS.p (protein) per HGVS 21.0 recommendations
-- **Functional consequence** — canonical consequence class (missense, nonsense, frameshift, splice, synonymous, etc.)
-- **Population allele frequencies** — gnomAD exome and genome AF, popmax AF
-- **ClinVar** — clinical significance, review status, condition name
-- **Functional prediction scores** — REVEL, AlphaMissense, CADD, SpliceAI (via dbNSFP v4.7a)
-- **ACMG/AMP classification** — Pathogenic / Likely Pathogenic / VUS / Likely Benign / Benign with per-criterion evidence detail
+- **Gene and transcript:** MANE Select preferred; full multi-transcript annotation available
+- **HGVS nomenclature:** HGVS.c (cDNA) and HGVS.p (protein) per HGVS 21.0 recommendations
+- **Functional consequence:** canonical consequence class (missense, nonsense, frameshift, splice, synonymous, etc.)
+- **Population allele frequencies:** gnomAD exome and genome AF, popmax AF
+- **ClinVar:** clinical significance, review status, condition name
+- **Functional prediction scores:** REVEL, AlphaMissense, CADD, SpliceAI (via dbNSFP v4.7a)
+- **ACMG/AMP classification:** Pathogenic / Likely Pathogenic / VUS / Likely Benign / Benign with per-criterion evidence detail
 
 ### Structural Variant Engine
 
-- **HGVS genomic notation** — g.start_end_del/dup/inv/ins/bnd/cpx per SV type
-- **Gene and exon overlap** — interval tree overlap (whole-gene-deletion / partial-exonic / intronic / intergenic)
-- **gnomAD-SV allele frequency** — 50% reciprocal overlap
-- **DGV** — variant ID and population frequency
-- **ClinGen dosage sensitivity** — haploinsufficiency (HI) and triplosensitivity (TS) scores
+- **HGVS genomic notation:** g.start_end_del/dup/inv/ins/bnd/cpx per SV type
+- **Gene and exon overlap:** interval tree overlap (whole-gene-deletion / partial-exonic / intronic / intergenic)
+- **gnomAD-SV allele frequency:** 50% reciprocal overlap
+- **DGV:** variant ID and population frequency
+- **ClinGen dosage sensitivity:** haploinsufficiency (HI) and triplosensitivity (TS) scores
 - Supports DEL, DUP, INV, INS, BND, CPX, CNV
 
 ### Mitochondrial Variant Engine
 
-- **Heteroplasmy** — level from VCF AF field; classified as homoplasmic / heteroplasmic / low-level
-- **MT locus** — full rCRS annotation: 22 tRNAs by name, MT-12S/MT-16S rRNA, 13 protein-coding MT genes (MT-ND1–6, MT-CO1–3, MT-ATP6/8, MT-CYB), control region
-- **MITOMAP** — disease classification and population frequencies (stratified by haplogroup)
-- **MitoTip** — tRNA variant pathogenicity score and classification
-- **PON-mt-tRNA** — population-matched tRNA variant score
-- **gnomAD-MT** — allele frequency and maximum heteroplasmy level
+- **Heteroplasmy:** level from VCF AF field; classified as homoplasmic / heteroplasmic / low-level
+- **MT locus:** full rCRS annotation: 22 tRNAs by name, MT-12S/MT-16S rRNA, 13 protein-coding MT genes (MT-ND1–6, MT-CO1–3, MT-ATP6/8, MT-CYB), control region
+- **MITOMAP:** disease classification and population frequencies (stratified by haplogroup)
+- **MitoTip:** tRNA variant pathogenicity score and classification
+- **PON-mt-tRNA:** population-matched tRNA variant score
+- **gnomAD-MT:** allele frequency and maximum heteroplasmy level
 
 ---
 
@@ -209,10 +209,10 @@ VarNova implements the Tavtigian 2018/2020 quantitative Bayesian point framework
 | PS1 | Strong | Same amino acid change as established pathogenic ClinVar variant |
 | PM2 | Supporting* | Absent or rare in gnomAD (downgraded from Moderate — see below) |
 | PM4 | Moderate | In-frame indel or stop-loss |
-| PM5 | Moderate | Novel missense at codon of known pathogenic missense |
+| PM5 | Moderate | Novel missense at the codon of known pathogenic missense |
 | PP2 | Supporting | Missense in gene with low benign missense tolerance (curated list) or gnomAD mis_z > 3.09 (99th-percentile missense constraint) |
 | PP3 / PP3_AM | Supporting | AlphaMissense > 0.564 (primary, Cheng et al. 2023 calibrated threshold); falls back to ≥3/4 damaging votes (SIFT, PolyPhen, CADD, EVE) when AlphaMissense unavailable |
-| BA1 | Stand-alone | High allele frequency — benign stand-alone |
+| BA1 | Stand-alone | High allele frequency  benign stand-alone |
 | BS1 | Strong | Allele frequency greater than expected for disorder |
 | BP1 | Supporting | Missense in gene where truncating variants are the mechanism |
 | BP4 / BP4_AM | Supporting | AlphaMissense < 0.340 (primary, Cheng et al. 2023 calibrated threshold); falls back to ≥3/4 benign votes (SIFT, PolyPhen, CADD, EVE) when AlphaMissense unavailable |
@@ -287,11 +287,11 @@ SNV/Indel      Structural    Mitochondrial
       sample.snv.tsv  sample.sv.tsv  sample.mt.tsv
 ```
 
-**Shared reference databases** — RefSeq gene models, gnomAD, ClinVar, dbNSFP, gnomAD-SV, DGV, ClinGen, gnomAD-MT, MITOMAP, MitoTip — are loaded once at startup and memory-mapped read-only across all threads. Each thread performs independent binary-index lookups (O(log n)) with zero data duplication between threads.
+**Shared reference databases:** RefSeq gene models, gnomAD, ClinVar, dbNSFP, gnomAD-SV, DGV, ClinGen, gnomAD-MT, MITOMAP, MitoTip — are loaded once at startup and memory-mapped read-only across all threads. Each thread performs independent binary-index lookups (O(log n)) with zero data duplication between threads.
 
-**Memory**: VarNova PSS (Proportional Set Size, including file-backed mmap pages) is ~57 GB on a 28M-variant run with SNV/indel databases. Private anonymous memory is ≈300 MB. The page cache shares database pages across any other processes using the same files. Each .vnidx binary index section is prefetched at open (`MADV_WILLNEED`); `--memory-mode low` evicts completed chromosome pages via `MADV_DONTNEED` at chromosome boundaries, keeping peak RSS at ~3–4 GB on machines with <32 GB RAM.
+**Memory:** VarNova PSS (Proportional Set Size, including file-backed mmap pages) is ~57 GB on a 28M-variant run with SNV/indel databases. Private anonymous memory is ≈300 MB. The page cache shares database pages across any other processes using the same files. Each .vnidx binary index section is prefetched at open (`MADV_WILLNEED`); `--memory-mode low` evicts completed chromosome pages via `MADV_DONTNEED` at chromosome boundaries, keeping peak RSS at ~3–4 GB on machines with <32 GB RAM.
 
-**Scalability**: throughput scales from 1 to ~24 threads; throughput plateaus beyond that due to I/O saturation, not CPU limits. Tested at 100M variants on a single node (993,344 var/s peak).
+**Scalability:** throughput scales from 1 to ~24 threads; throughput plateaus beyond that due to I/O saturation, not CPU limits. Tested at 100M variants on a single node (993,344 var/s peak).
 
 ---
 
@@ -326,7 +326,7 @@ Databases are pre-processed into `.vnidx` binary index files (memory-mappable, O
 
 With `--split-output`, VarNova writes three separate TSV files: `<sample>.<asm>.varnova.snv.tsv`, `.sv.tsv`, `.mt.tsv`. Without `--split-output`, all variants are written to stdout in a unified TSV.
 
-**SNV/indel output** — one row per variant per transcript (MANE Select first):
+**SNV/indel output**  one row per variant per transcript (MANE Select first):
 
 ```
 CHROM  POS  REF  ALT  GENE  TRANSCRIPT  CONSEQUENCE
@@ -337,7 +337,7 @@ REVEL  ALPHAMISSENSE  CADD_PHRED  SPLICAI_MAX
 ACMG_CLASS  ACMG_SCORE  ACMG_CRITERIA  ACMG_EVIDENCE_DETAIL
 ```
 
-**SV output** — one row per structural variant:
+**SV output**  one row per structural variant:
 
 ```
 CHROM  POS  REF  ALT  SV_TYPE  SV_LEN  SV_END  SV_HGVS  SV_CLASS
@@ -346,7 +346,7 @@ GNOMAD_SV_AF  GNOMAD_SV_POPMAX  DGV_ID  DGV_AF
 CLINGEN_HI  CLINGEN_TS
 ```
 
-**MT output** — one row per mitochondrial variant:
+**MT output**  one row per mitochondrial variant:
 
 ```
 CHROM  POS  REF  ALT  GENE  TRANSCRIPT  CONSEQUENCE  HGVS_C  HGVS_P
@@ -357,26 +357,6 @@ MITOMAP_FREQ_AF  MITOMAP_FREQ_AF_L  MITOMAP_FREQ_AF_M  MITOMAP_FREQ_AF_N
 ```
 
 Full column reference: `docs/output_columns.md`
-
----
-
-## Repository Structure
-
-```
-VarNova/
-├── crates/
-│   ├── varnova-core/      # variant types, error types, shared traits
-│   ├── varnova-io/        # VCF parsing, binary index (.vnidx), mmap
-│   ├── varnova-anno/      # annotation engine: gene/Tx, HGVS, ACMG
-│   ├── varnova-cli/       # CLI binary (varnova)
-│   └── varnova-py/        # Python bindings (PyO3)
-├── benchmark/             # reproducible benchmark scripts and configs
-│   ├── performance/       # GIAB 28M 4-tool performance benchmark
-│   └── accuracy/          # ClinVar 95,599-variant accuracy benchmark
-├── Manuscript/            # manuscript figures, benchmark data, draft
-├── docs/                  # user guide, database prep, output reference
-└── tests/                 # integration tests
-```
 
 ---
 
@@ -399,7 +379,7 @@ bash run_accuracy.sh
 python compute_clinvar_accuracy.py
 ```
 
-Scores all 4 tools on gene concordance, transcript selection, HGVS.c, HGVS.p, and consequence class against ClinVar ≥2-star P/LP variants.
+Scores all 4 tools on gene concordance, transcript selection, and HGVS.c, HGVS.p, and consequence class against ClinVar ≥2-star P/LP variants.
 
 ---
 
@@ -427,21 +407,21 @@ for variant in results:
 
 ## Roadmap
 
-### v1.0.0 — current release
+### v1.0.0 - current release
 
 **Annotation engines**
-- **Three annotation engines**: SNV/indel, Structural Variant (SV), and Mitochondrial (MT) — all implemented and dispatched from the same parallel pipeline
-- `--split-output` — writes separate `<sample>.<asm>.varnova.snv.tsv`, `.sv.tsv`, `.mt.tsv`
-- MANE Select transcript prioritization for SNV/indel
+- **Three annotation engines:** SNV/indel, Structural Variant (SV), and Mitochondrial (MT),  all implemented and dispatched from the same parallel pipeline
+- `--split-output`  writes separate `<sample>.<asm>.varnova.snv.tsv`, `.sv.tsv`, `.mt.tsv`
+- MANE Select transcript prioritisation for SNV/indel
 
 **HGVS nomenclature**
 - HGVS.c and HGVS.p generation (HGVS 21.0) for SNV/indel
-- Frameshift HGVS.p per v21 §12.3 — reports `p.Leu123Phefs*8` (first altered residue + distance to premature stop, translated from altered mRNA)
-- In-frame insertion HGVS.p — `p.Leu123_Phe124insGly` notation; no longer emits `p.?`
+- Frameshift HGVS.p per v21 §12.3  reports `p.Leu123Phefs*8` (first altered residue + distance to premature stop, translated from altered mRNA)
+- In-frame insertion HGVS.p  `p.Leu123_Phe124insGly` notation; no longer emits `p.?`
 - HGVS genomic notation (g.start_end_del/dup/inv) for SV
 
 **ACMG/AMP classification**
-- ACMG/AMP germline classification — Tavtigian 2020 Bayesian point framework
+- ACMG/AMP germline classification  Tavtigian 2020 Bayesian point framework
 - PM2 at Supporting strength (ClinGen SVI 2020)
 - 12 ACMG criteria (PVS1, PS1, PM2, PM4, PM5, PP2, PP3/PP3_AM, BA1, BS1, BP1, BP4/BP4_AM, BP7)
 - PVS1 for frameshift and stop-gain (Very Strong); SplicingVariant and StartLoss (Strong per ClinGen SVI 2019)
@@ -454,24 +434,24 @@ for variant in results:
 - gnomAD v4.1.1 exome/genome, gnomAD-SV, gnomAD-MT integration
 - gnomAD gene constraint (LOEUF, mis_z) for PVS1 modulation and PP2 gating
 - ClinVar, dbNSFP v4.7a, SpliceAI, DGV, ClinGen HI/TS, MITOMAP, MitoTip, PON-mt-tRNA
-- `--mode germline|somatic` — somatic mode adds TUMOR_VAF, GERMLINE_FILTER, VICC_TIER columns
-- `--phenotype` — HPO-based phenotype scoring (PHENO_SCORE, PHENO_RANK)
+- `--mode germline|somatic`  somatic mode adds TUMOR_VAF, GERMLINE_FILTER, VICC_TIER columns
+- `--phenotype` HPO-based phenotype scoring (PHENO_SCORE, PHENO_RANK)
 
 **Performance and memory**
 - Parallel annotation via Rayon (up to 48 threads)
 - Binary .vnidx database format with O(log n) lookup
 - Index section prefetched into page cache at open (MADV_WILLNEED)
-- `--memory-mode low` — releases per-chromosome mmap pages after processing; keeps peak RSS at ~3–4 GB on constrained machines vs ~57 GB default
+- `--memory-mode low`  releases per-chromosome mmap pages after processing; keeps peak RSS at ~3–4 GB on constrained machines vs ~57 GB default
 - Python bindings (PyO3)
 - Validated on 27,998,867 GIAB variants and 95,599 ClinVar P/LP variants
 
-### v1.1 — planned
-- PM1 — mutational hotspot / critical domain evidence
+### v1.1 - planned
+- PM1  mutational hotspot / critical domain evidence
 - BA1 FAF-corrected filtering allele frequency
 
 ### Future
-- PS4 — case/control variant prevalence
-- Pangenome / graph genome reference support
+- PS4 case/control variant prevalence
+- Pangenome/graph genome reference support
 - Distributed annotation for cloud-scale cohorts
 
 ---
@@ -481,11 +461,7 @@ for variant in results:
 If you use VarNova in published work, please cite:
 
 ```
-Robin Tomar.
-VarNova: A High-Performance Framework for Genomic Variant Annotation
-and Clinically Current ACMG/AMP Classification.
-2026. (Manuscript submitted)
-```
+
 
 ---
 
@@ -499,10 +475,10 @@ MIT. See [LICENSE](LICENSE).
 
 VarNova builds on the following public resources:
 
-- NCBI RefSeq and MANE (National Center for Biotechnology Information)
+- NCBI RefSeq and MANE (National Centre for Biotechnology Information)
 - ClinVar (Landrum et al.)
 - ClinGen Sequence Variant Interpretation working group (Brnich et al. 2020)
-- Genome in a Bottle Consortium — GIAB (Zook et al.)
+- Genome in a Bottle Consortium - GIAB (Zook et al.)
 - gnomAD (Karczewski et al.)
 - dbNSFP (Liu et al.)
 - REVEL (Ioannidis et al.)
